@@ -96,11 +96,14 @@ async fn a_timeout_is_never_reported_as_success() {
         .await
         .unwrap();
     let error = client
-        .request(&Request::Switch {
-            checkout: Some(combat.clone()),
-            token: None,
-            take_over: false,
-        })
+        .ask(
+            None,
+            &Request::Switch {
+                checkout: Some(combat.clone()),
+                token: None,
+                take_over: false,
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, Code::Timeout);
@@ -238,6 +241,59 @@ async fn a_script_that_undo_brought_back_still_belongs_to_rxk() {
     rig.until_source("Legacy", "return 'new'\n").await;
     rig.studio.switch(&combat).await.unwrap();
     assert!(rig.studio.find("Legacy").is_none());
+}
+
+#[tokio::test]
+async fn a_place_reopened_without_saving_catches_up() {
+    let (mut rig, main, combat) = on_main().await;
+    let saved = rig.studio.instances();
+    for text in ["return 7\n", "return 8\n"] {
+        write(&rig.fixture.main, "demo/Balance.luau", text);
+        rig.until_source("Balance", text).await;
+    }
+    rig.studio.switch(&combat).await.unwrap();
+    write(&rig.fixture.combat, "demo/Balance.luau", "return 9\n");
+    rig.until_source("Balance", "return 9\n").await;
+    let current = rig.studio.names();
+
+    rig.studio.reopen("studio-2", saved.clone());
+    rig.reconnect().await;
+    rig.studio.claim(None).await.unwrap();
+    assert_eq!(rig.settled().await.state, SyncState::Verified);
+    assert_eq!(rig.studio.source("Balance").unwrap(), "return 9\n");
+    assert_eq!(rig.studio.names(), current);
+    assert!(rig.studio.find("Legacy").is_none());
+
+    undo_in_studio(&rig);
+    assert_eq!(rig.blocked().await.code, Code::Conflict);
+    rig.studio.switch(&main).await.unwrap();
+    rig.studio.edit("Balance", "return 7\n");
+    rig.studio.send(rxk::protocol::Inbound::Changed);
+    assert_eq!(rig.blocked().await.code, Code::Conflict);
+    assert_eq!(rig.studio.source("Balance").unwrap(), "return 7\n");
+}
+
+#[tokio::test]
+async fn an_edit_in_a_reopened_place_still_blocks() {
+    let (mut rig, _, _) = on_main().await;
+    let saved = rig.studio.instances();
+    write(&rig.fixture.main, "demo/Balance.luau", "return 7\n");
+    rig.until_source("Balance", "return 7\n").await;
+
+    rig.studio.reopen("studio-2", saved.clone());
+    rig.studio.edit("Balance", "return 'by hand'\n");
+    rig.reconnect().await;
+    rig.studio.claim(None).await.unwrap();
+    let problem = rig.blocked().await;
+    assert_eq!(problem.paths, ["ReplicatedStorage.RxkDemo.Balance"]);
+    assert_eq!(rig.studio.source("Balance").unwrap(), "return 'by hand'\n");
+
+    rig.stop().await;
+    rig.studio.reopen("studio-2", saved);
+    rig.start().await;
+    rig.reconnect().await;
+    rig.until_source("Balance", "return 7\n").await;
+    assert_eq!(rig.settled().await.state, SyncState::Verified);
 }
 
 #[tokio::test]

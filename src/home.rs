@@ -7,11 +7,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::manifest::{InstancePath, Manifest, digest};
+use crate::manifest::{Manifest, Versions, digest};
 use crate::plan::Change;
 use crate::protocol::{Code, Problem};
 
 const STATE_VERSION: u32 = 1;
+const MAX_EARLIER_BYTES: u64 = 4 << 20;
 
 #[derive(Clone, Debug)]
 pub struct Home(PathBuf);
@@ -58,7 +59,6 @@ pub struct TargetState {
     pub version: u32,
     pub repository: String,
     pub target: String,
-    pub roots: Vec<InstancePath>,
     pub binding: Option<Binding>,
     pub generation: u64,
     pub revision: u64,
@@ -68,6 +68,8 @@ pub struct TargetState {
     pub owned: Manifest,
     #[serde(default)]
     pub removed: Manifest,
+    #[serde(default)]
+    pub reopened: bool,
     pub pending: Option<Transition>,
 }
 
@@ -94,16 +96,19 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Problem> {
     }
 }
 
+fn private() -> fs::OpenOptions {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
 fn replace_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Problem> {
     let write = || -> std::io::Result<()> {
         let parent = path.parent().expect("state files live in a directory");
         fs::create_dir_all(parent)?;
         let temporary = path.with_extension(format!("{}.tmp", random_hex(4)));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&temporary)?;
+        let mut file = private().write(true).create_new(true).open(&temporary)?;
         let written = file
             .write_all(&serde_json::to_vec(value)?)
             .and_then(|()| file.sync_all())
@@ -191,7 +196,7 @@ impl Trust {
     pub fn approve(&mut self, repository: &str, config: &Config, checkouts: Vec<String>) {
         let approval = self.approvals.entry(repository.to_string()).or_default();
         if approval.config_digest != config.digest() {
-            approval.config_digest = config.digest();
+            approval.config_digest = config.digest().to_string();
             approval.build_checkouts.clear();
         }
         for checkout in checkouts {
@@ -202,15 +207,60 @@ impl Trust {
     }
 }
 
+fn earlier_files(state_file: &Path) -> [PathBuf; 2] {
+    ["earlier.old", "earlier"].map(|extension| state_file.with_extension(extension))
+}
+
+pub fn retire(state_file: &Path, owned: &Manifest, next: &Manifest) -> Result<(), Problem> {
+    let mut leaving = owned.clone();
+    leaving
+        .0
+        .retain(|path, node| next.0.get(path) != Some(node));
+    if leaving.0.is_empty() {
+        return Ok(());
+    }
+    let [old, current] = earlier_files(state_file);
+    let write = || -> std::io::Result<()> {
+        if fs::metadata(&current).is_ok_and(|file| file.len() > MAX_EARLIER_BYTES) {
+            fs::rename(&current, &old)?;
+        }
+        let line = format!("\n{}", serde_json::to_string(&leaving)?);
+        let mut file = private().append(true).create(true).open(&current)?;
+        file.write_all(line.as_bytes())
+    };
+    write().map_err(|error| storage("write", &current, error))
+}
+
+pub fn earlier(state_file: &Path) -> Result<Versions, Problem> {
+    let mut versions = Versions::new();
+    for file in earlier_files(state_file) {
+        let bytes = match fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(storage("read", &file, error)),
+        };
+        for line in bytes.split(|byte| *byte == b'\n') {
+            let Ok(retired) = serde_json::from_slice::<Manifest>(line) else {
+                continue;
+            };
+            for (path, node) in retired.0 {
+                let known = versions.entry(path).or_default();
+                if !known.contains(&node) {
+                    known.push(node);
+                }
+            }
+        }
+    }
+    Ok(versions)
+}
+
 impl TargetState {
-    pub fn load(path: &Path, repository: &str, config: &Config) -> Result<Self, Problem> {
-        let roots: Vec<InstancePath> = config.roots.iter().map(|r| r.instance.clone()).collect();
+    pub fn load(path: &Path, repository: &str, target: &str) -> Result<Self, Problem> {
         let Some(state) = read_json::<TargetState>(path)? else {
             return Ok(TargetState {
                 version: STATE_VERSION,
                 repository: repository.into(),
-                target: config.target.clone(),
-                roots,
+                target: target.into(),
                 binding: None,
                 generation: 0,
                 revision: 0,
@@ -219,6 +269,7 @@ impl TargetState {
                 paused: false,
                 owned: Manifest::default(),
                 removed: Manifest::default(),
+                reopened: false,
                 pending: None,
             });
         };
@@ -229,15 +280,11 @@ impl TargetState {
                 format!("state version {} is not supported", state.version),
             ));
         }
-        if state.roots != roots && !(state.owned.0.is_empty() && state.pending.is_none()) {
-            return Err(storage(
-                "use",
-                path,
-                "the managed roots changed while rxk still owns instances under the old ones; \
-                 restore the old mapping, or delete this file and clear the old folders in Studio",
-            ));
-        }
-        Ok(TargetState { roots, ..state })
+        Ok(state)
+    }
+
+    pub fn saved_binding(path: &Path) -> Option<Binding> {
+        read_json::<TargetState>(path).ok()??.binding
     }
 
     pub fn save(&self, path: &Path) -> Result<(), Problem> {
@@ -261,23 +308,48 @@ mod tests {
     fn state_survives_a_round_trip_and_rejects_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let file = Home::at(dir.path()).state_file("/repo", "t");
-        let mut state = TargetState::load(&file, "/repo", &config("A")).unwrap();
+        let mut state = TargetState::load(&file, "/repo", "t").unwrap();
         state.generation = 4;
         state
             .owned
             .0
             .insert(vec!["ReplicatedStorage".into()], Node::folder());
         state.save(&file).unwrap();
-        assert_eq!(
-            TargetState::load(&file, "/repo", &config("A")).unwrap(),
-            state
-        );
-        assert!(TargetState::load(&file, "/repo", &config("B")).is_err());
+        assert_eq!(TargetState::load(&file, "/repo", "t").unwrap(), state);
 
         let leftovers = fs::read_dir(file.parent().unwrap()).unwrap().count();
         assert_eq!(leftovers, 1);
         fs::write(&file, "{").unwrap();
-        assert!(TargetState::load(&file, "/repo", &config("A")).is_err());
+        assert!(TargetState::load(&file, "/repo", "t").is_err());
+    }
+
+    #[test]
+    fn earlier_versions_survive_a_torn_write_and_stay_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.json");
+        let holding = |text: &str| {
+            let node = Node::module(digest(text.as_bytes()));
+            Manifest([(vec!["A".to_string()], node)].into())
+        };
+        let versions = || earlier(&file).unwrap().remove(&vec!["A".to_string()]);
+        assert_eq!(versions(), None);
+        retire(&file, &holding("1"), &holding("1")).unwrap();
+        assert_eq!(versions(), None);
+
+        retire(&file, &holding("1"), &holding("2")).unwrap();
+        let [old, current] = earlier_files(&file);
+        let mut torn = private().append(true).open(&current).unwrap();
+        torn.write_all(b"\n[{\"p\":[\"A").unwrap();
+        retire(&file, &holding("2"), &Manifest::default()).unwrap();
+        retire(&file, &holding("1"), &holding("3")).unwrap();
+        let expected = ["1", "2"].map(|text| holding(text).0.into_values().next().unwrap());
+        assert_eq!(versions().unwrap(), expected);
+
+        torn.set_len(MAX_EARLIER_BYTES + 1).unwrap();
+        retire(&file, &holding("3"), &holding("4")).unwrap();
+        assert!(fs::metadata(&old).unwrap().len() > MAX_EARLIER_BYTES);
+        assert!(fs::metadata(&current).unwrap().len() < 1000);
+        assert_eq!(versions().unwrap().len(), 3);
     }
 
     #[test]

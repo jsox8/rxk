@@ -7,66 +7,19 @@ local Tree = require("../src/Tree")
 local View = require("../src/View")
 local support = require("./support")
 
-local BIN = `{process.cwd}target/debug`
 local BASE = process.args[1]
-if not BASE or fs.isDir(BASE) then
-	error("pass a directory that does not exist yet")
-end
+local service = support.service(BASE)
+local run, startDaemon, finish, expect = service.run, service.start, service.finish, support.expect
+local MAIN, COMBAT = service.main, `{BASE}/repo/work trees/combat`
 
-local port = tostring(math.random(41000, 46999))
-local env = { RXK_HOME = `{BASE}/home`, RXK_PORT = port }
-local MAIN, COMBAT = `{BASE}/repo/main`, `{BASE}/repo/work trees/combat`
-
-local function run(program, arguments, cwd)
-	local result = process.exec(`{BIN}/{program}`, arguments, { cwd = cwd, env = env })
-	if not result.ok then
-		error(`{program} {table.concat(arguments, " ")}: {result.stdout}{result.stderr}`, 2)
-	end
-	return result.stdout
-end
-
-local daemon
-local function startDaemon()
-	daemon = process.create(`{BIN}/rxk`, { "dev" }, { cwd = MAIN, env = env })
-	local output = ""
-	while true do
-		output ..= daemon.stdout:read() or error(`rxk dev stopped: {daemon.stderr:readToEnd()}`)
-		local code = string.match(output, "pairing code (%w+)")
-		if code then
-			return code
-		end
-	end
-end
-
-local function finish(code)
-	pcall(function()
-		daemon:kill()
-		daemon:status()
-	end)
-	process.exit(code)
-end
-
-local started = os.clock()
 local world = support.world()
 local root = world.root
-local host = support.host(world, { connect = support.connect(port) })
+local host = support.host(world, { connect = support.connect(service.port) })
 local session = Session.new(host, Tree, function() end)
 local panel = View.controller(session, function() end)
 
 local function until_(what, accept)
-	local deadline = os.clock() + 15
-	while not accept() do
-		if os.clock() > deadline then
-			error(`timed out waiting for {what}: {support.encode(session.status or {})}`, 2)
-		end
-		task.wait(0.01)
-	end
-end
-
-local function expect(actual, expected, what)
-	if actual ~= expected then
-		error(`{what}: expected {tostring(expected)}, got {tostring(actual)}`, 2)
-	end
+	support.until_(what, session, accept)
 end
 
 local function source(name)
@@ -106,10 +59,6 @@ local function press(name)
 	settled()
 end
 
-local function step(name)
-	print(string.format("%6.2fs  %s", os.clock() - started, name))
-end
-
 local ok, failure = xpcall(function()
 	run("examples/fixture", { `{BASE}/repo` }, process.cwd)
 	run("rxk", { "trust" }, MAIN)
@@ -120,7 +69,7 @@ local ok, failure = xpcall(function()
 	until_("the worktree list", function()
 		return #session.worktrees == 2
 	end)
-	step("paired, both worktrees listed")
+	support.step("paired, both worktrees listed")
 
 	preview("main")
 	press("Switch")
@@ -128,7 +77,7 @@ local ok, failure = xpcall(function()
 	local shared, balance = root.Shared, root.Balance
 	local note = support.instance("StringValue", "DesignerNote", root)
 	note.Value = "keep me"
-	step("main is active")
+	support.step("main is active")
 
 	local model = preview("combat")
 	expect(
@@ -143,7 +92,7 @@ local ok, failure = xpcall(function()
 	expect(root:FindFirstChild("Legacy"), nil, "Legacy")
 	expect(root.Shared, shared, "Shared identity")
 	expect(root.Balance, balance, "Balance identity")
-	step("combat is active, Shared kept its identity")
+	support.step("combat is active, Shared kept its identity")
 
 	fs.writeFile(`{MAIN}/demo/Balance.luau`, "return 110\n")
 	task.wait(0.8)
@@ -154,10 +103,10 @@ local ok, failure = xpcall(function()
 	expect(root:FindFirstChild("Crit"), nil, "Crit")
 	expect(note.Parent, root, "DesignerNote parent")
 	expect(note.Value, "keep me", "DesignerNote value")
-	step("previous returned to the latest main")
+	support.step("previous returned to the latest main")
 
 	press("Previous")
-	daemon:kill()
+	service.kill()
 	until_("the disconnect", function()
 		return session.link == "retrying"
 	end)
@@ -171,7 +120,7 @@ local ok, failure = xpcall(function()
 	fs.writeFile(`{MAIN}/demo/Balance.luau`, "return 120\n")
 	task.wait(0.8)
 	expect(source("Balance"), "return 275\n", "a late main edit")
-	step("a killed daemon recovered combat without input")
+	support.step("a killed daemon recovered combat without input")
 
 	run("rxk", { "switch", "--previous" }, MAIN)
 	settled()
@@ -181,7 +130,7 @@ local ok, failure = xpcall(function()
 	local status = support.decode(run("rxk", { "status", "--json" }, MAIN))
 	expect(status.active.label, "combat", "the CLI follows the panel")
 	expect(status.revision, session.status.revision, "revision")
-	step("panel and CLI agree")
+	support.step("panel and CLI agree")
 
 	fs.writeFile(`{COMBAT}/demo/Balance.luau`, "return 300\n")
 	until_("a live edit", function()
@@ -189,14 +138,31 @@ local ok, failure = xpcall(function()
 	end)
 	expect(root.Balance, balance, "Balance identity after every step")
 	settled()
-	step("live edit arrived")
+	support.step("live edit arrived")
+
+	fs.writeFile(`{COMBAT}/demo/Boot.server.luau`, "return 1\n")
+	fs.writeDir(`{COMBAT}/demo/Pack`)
+	fs.writeFile(`{COMBAT}/demo/Pack/Child.luau`, "return 1\n")
+	until_("a new directory", function()
+		return root:FindFirstChild("Boot") and root:FindFirstChild("Pack")
+	end)
+	settled()
+	expect(root.Boot.ClassName, "Script", "Boot")
+	local child = root.Pack.Child
+	fs.writeFile(`{COMBAT}/demo/Pack/init.luau`, "return 2\n")
+	until_("the folder to become a module", function()
+		return root.Pack.ClassName == "ModuleScript"
+	end)
+	settled()
+	expect(child.Parent, root.Pack, "Child parent")
+	support.step("a folder became a module and kept its child")
 
 	balance.Source = "return 'typed in Studio'\n"
 	model = preview("main")
 	expect(model.buttons.Switch.enabled, false, "Switch with a conflict")
 	expect(string.find(model.preview, "BLOCKED", 1, true) ~= nil, true, model.preview)
 	expect(source("Balance"), "return 'typed in Studio'\n", "a Studio edit")
-	step("a Studio edit blocks the switch")
+	support.step("a Studio edit blocks the switch")
 end, function(message)
 	return `{message}\n{debug.traceback()}`
 end)

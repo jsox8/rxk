@@ -1,7 +1,8 @@
 use std::fs;
 
-use rxk::protocol::{BuildState, Code, SyncState};
+use rxk::protocol::{Assurance, BuildState, Code, SyncState};
 
+use crate::support::agent::Agent;
 use crate::support::fixture::{self, write};
 use crate::support::{Rig, trust};
 
@@ -22,7 +23,7 @@ for file in src/*.ts; do
 done
 "#;
 
-async fn rig(trusted: bool) -> Rig {
+pub async fn rig(trusted: bool) -> Rig {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().join("repo");
     let fixture = fixture::create(&base);
@@ -230,4 +231,36 @@ async fn a_real_roblox_ts_project_switches_and_rebuilds() {
     has("275");
     rig.studio.switch(&main).await.unwrap();
     has("100");
+
+    let agent = Agent::launch(&rig.home, rig.port()).await;
+    agent.bind(&rig.fixture.main).await.unwrap();
+    let source = ["src/Balance.ts"];
+    let broken = "export const balance: string = 1;\n";
+    write(&rig.fixture.main, source[0], broken);
+    let problem = agent.ensure(&source).await.unwrap_err();
+    assert_eq!(problem.code, Code::BuildFailed);
+    assert!(problem.message.contains("src/Balance.ts"), "{problem}");
+    has("100");
+
+    write(
+        &rig.fixture.main,
+        source[0],
+        "export const balance = 120;\n",
+    );
+    let clock = std::time::Instant::now();
+    let fixed = agent.ensure(&source).await.unwrap();
+    println!(
+        "roblox-ts save to an agent's verified: {:?}",
+        clock.elapsed()
+    );
+    assert_eq!(fixed.state, Assurance::Verified);
+    assert_eq!(fixed.revision, rig.status().await.revision);
+    has("120");
+    let again = agent.ensure(&source).await.unwrap();
+    assert_eq!((again.revision, again.writes), (fixed.revision, 0));
+
+    agent.bind(&rig.fixture.combat).await.unwrap();
+    let refused = agent.ensure(&source).await.unwrap_err();
+    assert_eq!(refused.code, Code::InactiveWorktree);
+    has("120");
 }

@@ -46,7 +46,7 @@ local BUILDS: { [string]: string } = {
 	failed = "BUILD FAILED",
 }
 
-local SYMBOLS: { [string]: string } = { create = "+", update = "~", remove = "-" }
+local SYMBOLS: { [string]: string } = { create = "+", update = "~", replace = "^", remove = "-" }
 
 local View = {}
 
@@ -78,18 +78,21 @@ local function describeHeader(session: any): string
 		return "Looking for rxk on this computer…"
 	end
 	local status = session.status
-	if not status then
+	if session.targets then
+		return "Which target is this window?"
+	elseif not status then
 		return "Connected"
 	end
 	local active = `Active: {if status.active then status.active.label else "none"}`
 	if session.window == "available" then
-		return `In use: {status.place or "no window yet"}\n{active}`
+		return `Target: {status.target}\nIn use: {status.place or "no window yet"}\n{active}`
 	end
 	local state = STATES[status.state] or status.state
 	if status.step then
 		state ..= `: {status.step}`
 	end
 	return table.concat({
+		`Target: {status.target}`,
 		`Place: {status.place or "none"}`,
 		active,
 		`State: {state}`,
@@ -118,6 +121,16 @@ local function describeRow(worktree: any, choice: Choice): Row
 	}
 end
 
+local function describeTarget(target: any): Row
+	return {
+		id = target.name,
+		title = `Use for {target.name}`,
+		detail = if target.placeId then `only place {target.placeId}` else "any place",
+		active = false,
+		selected = false,
+	}
+end
+
 local function describePreview(choice: Choice): string
 	local preview = choice.preview
 	if not preview then
@@ -128,6 +141,12 @@ local function describePreview(choice: Choice): string
 		`{if preview.from then preview.from.label else "nothing"} → {preview.to.label}`,
 		`{preview.create} create, {preview.update} update, {preview.remove} remove, {preview.unchanged} unchanged`,
 	}
+	if (preview.replace or 0) > 0 then
+		table.insert(lines, `{preview.replace} (^) change class and keep their children`)
+	end
+	for _, notice in preview.notices or {} do
+		table.insert(lines, `Note: {notice}`)
+	end
 	for _, conflict in preview.conflicts do
 		table.insert(lines, `BLOCKED  {conflict}`)
 	end
@@ -174,6 +193,11 @@ function View.describe(session: any, choice: Choice): Model
 		message = describeProblem(problem)
 	elseif connected and not active then
 		message = "rxk is not writing to this window."
+	elseif active and #(status.notices or {}) > 0 then
+		message = table.concat(status.notices, "\n")
+	elseif session.targets then
+		message =
+			"rxk.json has several targets, and none is set to this place. Nothing is written until you choose."
 	elseif session.link == "unpaired" then
 		message = "Run rxk dev, then enter the pairing code it shows."
 	end
@@ -181,6 +205,9 @@ function View.describe(session: any, choice: Choice): Model
 	local rows = {}
 	for index, worktree in if connected then session.worktrees else {} do
 		rows[index] = describeRow(worktree, choice)
+	end
+	for index, target in session.targets or {} do
+		rows[index] = describeTarget(target)
 	end
 
 	local paused = connected and status.paused
@@ -242,7 +269,7 @@ function View.controller(session: any, onChange: () -> ())
 	local choice: Choice = { expanded = false }
 	local controller = { choice = choice }
 
-	local function run(label: string, request: any, done: (any) -> ())
+	local function run(label: string, request: any, done: (any) -> (), target: string?)
 		if choice.busy then
 			return
 		end
@@ -260,10 +287,14 @@ function View.controller(session: any, onChange: () -> ())
 				done(result)
 			end
 			onChange()
-		end)
+		end, target)
 	end
 
 	function controller.select(id: string)
+		if session.targets then
+			run("Connecting this window…", { method = "claim" }, function() end, id)
+			return
+		end
 		if choice.busy or session.window ~= "active" then
 			return
 		end

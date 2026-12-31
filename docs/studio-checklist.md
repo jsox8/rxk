@@ -32,13 +32,32 @@ Record the date, Studio version and result next to each item.
 - [x] † Play sets edit mode off and Stop sets it back on, with a signal each time. A write during Play is refused.
 - [x] † 3,000 scripts apply in about 0.2 s, nested or in one folder.
 
+31 December 2026, same Studio version, plugin protocol 2, two unpublished local places opened one after the other. The figures above were taken with an earlier build and were not repeated.
+
+- [x] The five demo steps pass again. After `kill -9` the panel showed the offline edit within about half a second.
+- [x] Script, LocalScript and a Script with a Plugin `RunContext` arrive with the right class. A Folder became a ModuleScript, a Script and a Folder again, and kept the same child instance.
+- [x] An attribute added in Studio blocks a class change and names the instance. Retry sits directly under the message and recovers.
+- [x] The panel asks which target a window is, and nothing is written before the click.
+- [x] **M2 exit test.** A shared edit reached both places. A lobby-only edit wrote nothing to match. Match was saved, closed, and caught up after reopening and choosing its target, with the same instance. With match on a second worktree, edits in either worktree reached only their own window.
+- [x] A project that maps `ServerScriptService` and `StarterPlayerScripts` directly left scripts already there alone.
+- [x] **M1 exit test**, with real roblox-ts. A broken build was reported with its file and line. The fix came back `verified`, a repeat wrote nothing, and an inactive worktree was refused. A script edited in Studio was reported as a conflict and kept.
+- [x] A real roblox-ts pnpm workspace in both places. In Play, a server script imported the shared package through `rbxts_include` and printed the expected value. A shared edit saved during Play reached the other place at once and the playing one after Stop.
+
+## Found and changed since
+
+- A place closed without saving reopened with older scripts, and rxk blocked on them as if they were edits. rxk now recognises its own earlier versions. This is covered by automated tests with a fake Studio and has not been repeated in Studio.
+
 ## Before testing
 
 Open Studio windows one at a time and wait for each to finish loading. On 31 December 2026, two windows launched together were followed by one of them logging out the shared Studio sign-in, and every open window then received 401 errors.
 
 ## Still open
 
-- [ ] Retry sits directly under the message, and the take-over button names the worktree it will write.
+- [ ] Close a place without saving after several syncs, reopen it and choose its target: it catches up without a conflict.
+- [ ] Published places reach their target by place ID without a choice.
+- [ ] `emitLegacyScripts: false` gives scripts the Client and Server `RunContext`.
+- [ ] Latency figures with the current build.
+- [ ] The take-over button names the worktree it will write.
 - [ ] The toolbar button toggles the panel, and closing it leaves sync running.
 - [ ] The panel's position is remembered after a restart.
 - [ ] Text is readable in the light theme.
@@ -46,5 +65,4 @@ Open Studio windows one at a time and wait for each to finish loading. On 31 Dec
 - [ ] Run, and Test with a local server, behave like Play.
 - [ ] After sleep and wake, the plugin reconnects within a few seconds.
 - [ ] Opening another place in the same window needs a new choice.
-- [ ] A real roblox-ts project with `build` configured.
 - [ ] The README's rollback steps leave no rxk instances or plugin behind.

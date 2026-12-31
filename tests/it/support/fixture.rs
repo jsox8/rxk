@@ -69,3 +69,38 @@ pub fn create(base: &Path) -> Fixture {
     commit(&combat, "Change combat balance");
     Fixture { main, combat }
 }
+
+pub const DAMAGE: &str = "packages/combat/out/Damage.luau";
+
+pub fn project(own: &str) -> String {
+    format!(
+        r#"{{
+  "name": "{own}",
+  "tree": {{
+    "$className": "DataModel",
+    "ReplicatedStorage": {{ "Combat": {{ "$path": "../../packages/combat/out" }} }},
+    "ServerScriptService": {{ "{own}": {{ "$path": "out" }} }}
+  }}
+}}"#
+    )
+}
+
+pub fn places(base: &Path, config: &str) -> (PathBuf, PathBuf) {
+    fs::create_dir_all(base.join("main")).expect("create main");
+    let base = fs::canonicalize(base).expect("resolve base");
+    let (main, other) = (base.join("main"), base.join("other"));
+    git(&main, &["init", "--quiet"]);
+    write(&main, "rxk.json", config);
+    write(&main, DAMAGE, "return 1\n");
+    for (app, own) in [("lobby", "Lobby"), ("match", "Match")] {
+        let dir = format!("apps/{app}");
+        write(&main, &format!("{dir}/default.project.json"), &project(own));
+        write(&main, &format!("{dir}/out/Main.server.luau"), "return 1\n");
+    }
+    commit(&main, "Add two places");
+    let path = other.to_str().expect("fixture paths are UTF-8");
+    git(&main, &["worktree", "add", "--quiet", "-b", "other", path]);
+    write(&other, DAMAGE, "return 'other'\n");
+    commit(&other, "Change damage");
+    (main, other)
+}

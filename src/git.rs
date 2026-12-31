@@ -182,6 +182,18 @@ impl Repository {
             .ok_or_else(|| unavailable(id))
     }
 
+    pub async fn checkout_containing(&self, directory: &Path) -> Result<Checkout, Problem> {
+        let resolved = resolve(directory).await?;
+        if resolved.common_dir != self.common_dir {
+            return Err(problem(format!(
+                "{} belongs to a different repository than the one rxk is serving ({})",
+                directory.display(),
+                self.key()
+            )));
+        }
+        self.checkout_at(&resolved.top_level).await
+    }
+
     pub async fn checkout_at(&self, path: &Path) -> Result<Checkout, Problem> {
         self.checkouts()
             .await?
@@ -194,9 +206,9 @@ impl Repository {
 fn unavailable(id: &str) -> Problem {
     Problem::new(
         Code::CheckoutMissing,
-        format!("checkout {id} is no longer registered at a usable path"),
+        format!("there is no usable checkout with the ID `{id}`"),
     )
-    .with_action("Choose another checkout; Studio keeps its last good state.")
+    .with_action("Run `rxk worktree list` for the current IDs. Studio keeps its last good state.")
 }
 
 impl Checkout {

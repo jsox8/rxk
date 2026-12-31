@@ -10,9 +10,9 @@ use tokio::task::JoinSet;
 use crate::config::Config;
 use crate::git::Repository;
 use crate::home::{Home, TargetState, random_hex};
-use crate::protocol::{Code, Problem};
-use crate::server::{self, Gate};
-use crate::target::{Target, Timing};
+use crate::protocol::{Code, Problem, TargetInfo};
+use crate::server::{self, Gate, Route};
+use crate::target::{Setup, Shared, Target, Timing};
 
 const INBOX: usize = 256;
 
@@ -27,6 +27,7 @@ pub struct Daemon {
     pub epoch: String,
     pub repository: Repository,
     pub config: Config,
+    pub shared: Shared,
     gate: Arc<Gate>,
     tasks: JoinSet<()>,
 }
@@ -57,39 +58,52 @@ impl Daemon {
             .map_err(|error| Problem::new(Code::Storage, error.to_string()))?
             .port();
 
-        let state_file = home.state_file(&key, &config.target);
-        let mut state = TargetState::load(&state_file, &key, &config)?;
-        state.generation += 1;
-        state.save(&state_file)?;
-
         let epoch = random_hex(8);
-        let (inbox, messages) = mpsc::channel(INBOX);
+        let shared = Shared::default();
+        let mut tasks = JoinSet::new();
+        let mut routes = Vec::new();
+        for deployment in &config.targets {
+            let state_file = home.state_file(&key, &deployment.name);
+            let mut state = TargetState::load(&state_file, &key, &deployment.name)?;
+            state.generation += 1;
+            state.save(&state_file)?;
+            let (inbox, messages) = mpsc::channel(INBOX);
+            routes.push(Route {
+                info: TargetInfo {
+                    name: deployment.name.clone(),
+                    place_id: deployment.place_id.clone(),
+                },
+                state_file: state_file.clone(),
+                inbox,
+            });
+            let target = Target::new(Setup {
+                config: config.clone(),
+                deployment: deployment.clone(),
+                repository: repository.clone(),
+                home: home.clone(),
+                shared: shared.clone(),
+                epoch: epoch.clone(),
+                timing: options.timing,
+                state,
+                state_file,
+                inbox: messages,
+            });
+            tasks.spawn(target.run());
+        }
         let gate = Arc::new(Gate::new(
-            home.clone(),
+            home,
             epoch.clone(),
-            state.generation,
             port,
-            inbox,
+            routes,
             options.announce,
         ));
-        let target = Target::new(
-            config.clone(),
-            repository.clone(),
-            home,
-            state,
-            state_file,
-            epoch.clone(),
-            options.timing,
-            messages,
-        );
-        let mut tasks = JoinSet::new();
-        tasks.spawn(target.run());
         tasks.spawn(server::serve(listener, gate.clone()));
         Ok(Daemon {
             port,
             epoch,
             repository,
             config,
+            shared,
             gate,
             tasks,
         })

@@ -17,6 +17,14 @@ local function path(...)
 	return { "ReplicatedStorage", "RxkDemo", ... }
 end
 
+local function scope(...)
+	local paths = {}
+	for index, name in { ... } do
+		paths[index] = path(name)
+	end
+	return { anchors = { ROOT }, paths = paths }
+end
+
 local function create(at, source)
 	return {
 		p = at,
@@ -85,13 +93,13 @@ function tests.canonical_source_matches_the_daemon()
 	equal(Tree.canonical("a\r\r\nb"), "a\n\nb")
 end
 
-function tests.snapshot_reports_everything_under_the_root()
+function tests.snapshot_reports_everything_under_the_managed_paths()
 	local world = demo()
 	world.balance.Source = "return 100\r\n"
 	world.shared:SetAttribute("Owner", "designer")
 	instance("Folder", "Hidden", world.note)
 	instance("ModuleScript", "Child", world.legacy, "x")
-	local nodes, conflicts = Tree.snapshot(world.editor, { ROOT })
+	local nodes, conflicts = Tree.snapshot(world.editor, scope("Balance", "Shared", "Legacy", "DesignerNote"))
 	equal(#conflicts, 0)
 	local found = {}
 	for _, node in nodes do
@@ -103,12 +111,14 @@ function tests.snapshot_reports_everything_under_the_root()
 	equal(found.DesignerNote.c, "StringValue")
 	equal(found["DesignerNote/Hidden"], nil)
 	equal(found["Legacy/Child"].d, hash("x"))
+	nodes = Tree.snapshot(world.editor, scope("Balance", "Absent"))
+	equal(#nodes, 1, "only what was asked for")
 end
 
 function tests.snapshot_blocks_a_missing_duplicate_or_wrong_root()
 	local world = support.world()
 	local function reasons()
-		local _, conflicts = Tree.snapshot(world.editor, { ROOT })
+		local _, conflicts = Tree.snapshot(world.editor, scope())
 		return #conflicts
 	end
 	equal(reasons(), 0)
@@ -179,6 +189,80 @@ function tests.preflight_blocks_before_any_write()
 	blocks(function(world)
 		world.legacy:AddTag("Keep")
 	end, "Legacy")
+end
+
+local function replace(at, was, class, before, after)
+	return {
+		p = at,
+		kind = "replace",
+		c = class,
+		was = was,
+		before = if before then hash(before) else nil,
+		after = if after then hash(after) else nil,
+		source = after,
+	}
+end
+
+function tests.every_script_class_is_created_and_reported()
+	local world = support.world()
+	local ops = {}
+	for _, class in { "Script", "LocalScript", "Script:Client", "Script:Server", "Script:Plugin" } do
+		local op = create(path((string.gsub(class, ":", ""))), "return 1\n")
+		op.c = class
+		table.insert(ops, op)
+	end
+	local outcome = Tree.apply(world.editor, ops, "x", always)
+	equal(outcome.ok, true, outcome.reason)
+	equal(world.root.ScriptClient.ClassName, "Script")
+	equal(world.root.ScriptClient.RunContext.Name, "Client")
+	for index, node in Tree.readback(world.editor, ops) do
+		equal(node.c, ops[index].c)
+	end
+	world.root.ScriptServer.RunContext = roblox.Enum.RunContext.Client
+	outcome =
+		Tree.apply(world.editor, { replace(ops[4].p, "Script:Server", "Script", "return 1\n") }, "x", always)
+	equal(#outcome.conflicts, 1, "a changed RunContext is a Studio edit")
+end
+
+function tests.a_class_change_keeps_children_and_can_be_undone()
+	local function pack()
+		local world = support.world()
+		world.pack = instance("Folder", "Pack", world.root)
+		world.child = instance("ModuleScript", "Child", world.pack, "return 1\n")
+		world.note = instance("StringValue", "Note", world.pack)
+		return world
+	end
+	local ops = {
+		replace(path("Pack"), "Folder", "ModuleScript", nil, "return {}\n"),
+		update(path("Pack", "Child"), "return 1\n", "return 2\n"),
+		create(path("Pack", "New"), "return 3\n"),
+	}
+	local world = pack()
+	local outcome = Tree.apply(world.editor, ops, "x", always)
+	equal(outcome.ok, true, outcome.reason)
+	equal(world.root.Pack.ClassName, "ModuleScript")
+	equal(world.child.Parent, world.root.Pack)
+	equal(world.child.Source, "return 2\n")
+	equal(world.root.Pack.New.Source, "return 3\n")
+	equal(world.note.Parent, world.root.Pack)
+	equal(world.pack.Parent, nil)
+
+	world = pack()
+	world.editor.updateSource = function()
+		error("editor closed")
+	end
+	outcome = Tree.apply(world.editor, ops, "x", always)
+	equal(outcome.ok, false)
+	equal(outcome.restored, true)
+	equal(world.root:FindFirstChild("Pack"), world.pack)
+	equal(world.child.Parent, world.pack)
+	equal(world.note.Parent, world.pack)
+
+	world = pack()
+	world.pack:SetAttribute("Owner", "designer")
+	outcome = Tree.apply(world.editor, ops, "x", always)
+	equal(#outcome.conflicts, 1)
+	equal(world.pack.Parent, world.root)
 end
 
 function tests.a_failure_midway_restores_the_before_images()
@@ -297,20 +381,20 @@ local function connected(overrides)
 		return peer.sent[#peer.sent]
 	end
 
-	function peer.welcome(generation, epoch, secret)
+	function peer.welcome(epoch, secret)
 		local nonce = string.rep("s", 32)
-		peer.receive({ t = "challenge", protocol = 1, nonce = nonce, probes = { "" } })
+		peer.receive({ t = "challenge", protocol = 2, nonce = nonce, probes = { "" } })
 		local proof = peer.session:proof("daemon", secret or TOKEN, peer.sent[1].nonce, nonce)
 		peer.receive({
 			t = "welcome",
 			proof = proof,
 			epoch = epoch or "e1",
-			generation = generation,
 		})
 	end
 
 	function peer.apply(ctx, ops, total)
-		local full = { session = "window-1", place = "0", epoch = "e1", generation = 1, op = "1" }
+		local full =
+			{ target = "demo", session = "window-1", place = "0", epoch = "e1", generation = 1, op = "1" }
 		for key, value in ctx do
 			full[key] = value
 		end
@@ -320,7 +404,8 @@ local function connected(overrides)
 			ops = ops,
 			total = total or #ops,
 			label = "x",
-			roots = { ROOT },
+			anchors = { ROOT },
+			paths = { path("Balance") },
 			full = true,
 		})
 		return peer.last()
@@ -341,7 +426,7 @@ function tests.nothing_connects_before_pairing()
 	equal(peer.sent[1].t, "hello")
 	equal(peer.sent[1].pairing, nil)
 	local nonce = string.rep("s", 32)
-	peer.receive({ t = "challenge", protocol = 1, nonce = nonce, probes = { "abc" } })
+	peer.receive({ t = "challenge", protocol = 2, nonce = nonce, probes = { "abc" } })
 	local auth = peer.last()
 	equal(auth.proof, peer.session:proof("studio", "ABCDEFGH", peer.sent[1].nonce, nonce))
 	equal(auth.digests[1], "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")
@@ -358,7 +443,7 @@ function tests.an_impostor_on_the_port_cannot_send_operations()
 	peer.receive({ t = "apply", ops = SWITCH })
 	untouched(peer.world)
 	task.wait(0.05)
-	peer.welcome(1, "e1", "not the token")
+	peer.welcome("e1", "not the token")
 	equal(peer.session.link ~= "connected", true)
 	equal(peer.session.notice, "Another program is using rxk's port.")
 	untouched(peer.world)
@@ -367,7 +452,8 @@ end
 function tests.late_messages_never_write()
 	local peer = connected()
 	task.spawn(peer.session.run, peer.session)
-	peer.welcome(5)
+	peer.welcome()
+	equal(peer.apply({ generation = 5 }, {}).t, "nodes")
 	for _, ctx in
 		{
 			{ generation = 4 },
@@ -390,7 +476,7 @@ function tests.late_messages_never_write()
 	equal(peer.apply({ generation = 6 }, { late }).t, "failed")
 	peer.drop()
 	task.wait(0.05)
-	peer.welcome(5)
+	peer.welcome()
 	equal(peer.apply({ generation = 6 }, { late }).t, "failed")
 	equal(peer.world.balance.Source, "return 250\n")
 end
@@ -398,13 +484,13 @@ end
 function tests.staged_operations_do_not_survive_a_disconnect()
 	local peer = connected()
 	task.spawn(peer.session.run, peer.session)
-	peer.welcome(1)
-	local ctx = { session = "window-1", place = "0", epoch = "e1", generation = 1, op = "1" }
+	peer.welcome()
+	local ctx = { target = "demo", session = "window-1", place = "0", epoch = "e1", generation = 1, op = "1" }
 	peer.receive({ t = "stage", ctx = ctx, ops = { SWITCH[1], SWITCH[2] } })
 	equal(peer.last().t, "staged")
 	peer.drop()
 	task.wait(0.05)
-	peer.welcome(1)
+	peer.welcome()
 	equal(peer.apply({}, { SWITCH[3], SWITCH[4] }, 4).t, "failed")
 	untouched(peer.world)
 	peer.receive({ t = "stage", ctx = ctx, ops = { SWITCH[1], SWITCH[2] } })
@@ -419,7 +505,7 @@ function tests.a_playtest_blocks_writes_inside_the_plugin()
 		end,
 	})
 	task.spawn(peer.session.run, peer.session)
-	peer.welcome(1)
+	peer.welcome()
 	edit = false
 	peer.session:modeChanged()
 	equal(peer.last().t, "mode")
@@ -456,21 +542,9 @@ function tests.retries_are_capped_and_run_one_at_a_time()
 	equal(peer.waits[1], 0.25)
 end
 
-function tests.a_lost_connection_fails_open_requests()
-	local peer = connected()
-	task.spawn(peer.session.run, peer.session)
-	peer.welcome(1)
-	local problem
-	peer.session:request({ method = "status" }, function(_, reason)
-		problem = reason
-	end)
-	equal(peer.last().request.method, "status")
-	peer.drop()
-	equal(problem.code, "disconnected")
-end
-
 local function panel(state, extra)
 	local status = {
+		target = "demo",
 		state = state,
 		place = "Test Place",
 		active = { id = "a", label = "main" },
@@ -491,6 +565,42 @@ local function panel(state, extra)
 		previous = true,
 	}
 	return { link = "connected", window = "active", status = status, worktrees = { worktree } }
+end
+
+function tests.a_window_without_a_target_waits_for_a_choice()
+	local peer = connected()
+	task.spawn(peer.session.run, peer.session)
+	peer.welcome()
+	local targets = { { name = "lobby", placeId = "100001" }, { name = "match" } }
+	peer.receive({ t = "choose", targets = targets })
+	local controller = View.controller(peer.session, always)
+	local model = View.describe(peer.session, controller.choice)
+	equal(model.header, "Which target is this window?")
+	equal(#model.rows, 2)
+	equal(model.rows[1].detail, "only place 100001")
+	equal(model.rows[2].title, "Use for match")
+	for name, button in model.buttons do
+		equal(button.enabled and name ~= "Paths", false, name)
+	end
+	controller.select("match")
+	equal(peer.last().request.method, "claim")
+	equal(peer.last().target, "match")
+	peer.receive({ t = "state", status = panel("idle").status, window = "active", worktrees = {} })
+	equal(peer.session.targets, nil)
+	equal(string.find(View.describe(peer.session, controller.choice).header, "Target: demo", 1, true), 1)
+end
+
+function tests.a_lost_connection_fails_open_requests()
+	local peer = connected()
+	task.spawn(peer.session.run, peer.session)
+	peer.welcome()
+	local problem
+	peer.session:request({ method = "status" }, function(_, reason)
+		problem = reason
+	end)
+	equal(peer.last().request.method, "status")
+	peer.drop()
+	equal(problem.code, "disconnected")
 end
 
 local PREVIEW = {
@@ -531,7 +641,10 @@ end
 function tests.the_panel_describes_state_in_words()
 	local session = panel("switching", { step = "applying" })
 	local model = View.describe(session, { expanded = true, selected = "b", preview = PREVIEW })
-	equal(model.header, "Place: Test Place\nActive: main\nState: Switching: applying\nVerified revision: 3")
+	equal(
+		model.header,
+		"Target: demo\nPlace: Test Place\nActive: main\nState: Switching: applying\nVerified revision: 3"
+	)
 	equal(model.rows[1].title, "○ combat")
 	equal(model.rows[1].detail, "…/work trees/combat · uncommitted changes · BUILD FAILED · previous")
 	equal(
@@ -555,7 +668,7 @@ function tests.an_unused_window_says_so_and_only_offers_to_take_over()
 		requests += 1
 	end
 	local model = View.describe(session, { expanded = false })
-	equal(model.header, "In use: Test Place\nActive: main")
+	equal(model.header, "Target: demo\nIn use: Test Place\nActive: main")
 	equal(model.message, "rxk is not writing to this window.")
 	equal(model.hasProblem, false)
 	equal(model.preview, "")

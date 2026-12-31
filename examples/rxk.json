@@ -1,10 +1,7 @@
 {
   "target": "game",
   "placeId": "1234567890",
-  "roots": [
-    { "path": "out/shared", "instance": ["ReplicatedStorage", "Shared"] },
-    { "path": "out/server", "instance": ["ServerScriptService", "Modules"] }
-  ],
+  "project": "default.project.json",
   "build": {
     "command": ["node_modules/.bin/rbxtsc"],
     "inputs": ["src", "tsconfig.json", "package.json", "package-lock.json"],

@@ -1,8 +1,12 @@
 mod access;
+mod agents;
 mod builds;
 mod demo;
 mod live;
+mod monorepo;
+mod places;
 mod recovery;
+mod rojo;
 mod scale;
 mod support;
 mod takeover;

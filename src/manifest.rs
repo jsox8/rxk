@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,14 @@ pub const MAX_NAME_CHARS: usize = 100;
 pub enum Class {
     Folder,
     ModuleScript,
+    Script,
+    LocalScript,
+    #[serde(rename = "Script:Client")]
+    ClientScript,
+    #[serde(rename = "Script:Server")]
+    ServerScript,
+    #[serde(rename = "Script:Plugin")]
+    PluginScript,
 }
 
 impl Class {
@@ -19,6 +27,11 @@ impl Class {
         match self {
             Class::Folder => "Folder",
             Class::ModuleScript => "ModuleScript",
+            Class::Script => "Script",
+            Class::LocalScript => "LocalScript",
+            Class::ClientScript => "Script:Client",
+            Class::ServerScript => "Script:Server",
+            Class::PluginScript => "Script:Plugin",
         }
     }
 }
@@ -39,17 +52,23 @@ impl Node {
         }
     }
 
-    pub fn module(digest: Digest) -> Self {
+    pub fn script(class: Class, digest: Digest) -> Self {
         Node {
-            class: Class::ModuleScript,
+            class,
             digest: Some(digest),
         }
+    }
+
+    pub fn module(digest: Digest) -> Self {
+        Node::script(Class::ModuleScript, digest)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "Vec<Entry>", into = "Vec<Entry>")]
 pub struct Manifest(pub BTreeMap<InstancePath, Node>);
+
+pub type Versions = BTreeMap<InstancePath, Vec<Node>>;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
@@ -107,6 +126,17 @@ pub fn canonical_source(bytes: Vec<u8>) -> Result<String, String> {
         ));
     }
     Ok(text)
+}
+
+pub fn topmost<'a>(paths: impl IntoIterator<Item = &'a InstancePath>) -> Vec<InstancePath> {
+    let sorted: BTreeSet<&InstancePath> = paths.into_iter().collect();
+    let mut tops: Vec<InstancePath> = Vec::new();
+    for path in sorted {
+        if !tops.last().is_some_and(|top| path.starts_with(top)) {
+            tops.push(path.clone());
+        }
+    }
+    tops
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use crate::config::Build;
+use crate::config::Step;
 use crate::manifest::{Digest, digest};
 use crate::protocol::{Code, Problem};
 
@@ -37,10 +37,10 @@ fn collect(path: &Path, lines: &mut Vec<String>) -> std::io::Result<()> {
     Ok(())
 }
 
-pub async fn run(checkout: &Path, build: &Build) -> Result<(), Problem> {
+pub async fn run(checkout: &Path, build: &Step) -> Result<(), Problem> {
     let mut child = Command::new(&build.command[0])
         .args(&build.command[1..])
-        .current_dir(checkout)
+        .current_dir(checkout.join(&build.dir))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -60,8 +60,8 @@ pub async fn run(checkout: &Path, build: &Build) -> Result<(), Problem> {
         return Err(Problem::new(
             Code::BuildFailed,
             format!(
-                "the build did not finish within {} s",
-                build.timeout_seconds
+                "the build of {} did not finish within {} s",
+                build.name, build.timeout_seconds
             ),
         ));
     };
@@ -70,7 +70,8 @@ pub async fn run(checkout: &Path, build: &Build) -> Result<(), Problem> {
         Ok(status) => Err(Problem::new(
             Code::BuildFailed,
             format!(
-                "the build failed ({status})\n{}",
+                "the build of {} failed ({status})\n{}",
+                build.name,
                 [stdout, stderr].join("\n").trim()
             ),
         )
@@ -116,11 +117,14 @@ mod tests {
         assert_eq!(plain("cut \u{1b}[9"), "cut ");
     }
 
-    fn build(script: &str) -> Build {
-        Build {
+    fn build(script: &str) -> Step {
+        Step {
+            name: "target demo".into(),
+            dir: String::new(),
             command: ["sh", "-c", script].map(String::from).to_vec(),
             inputs: vec!["src".into()],
             timeout_seconds: 1,
+            output: None,
         }
     }
 

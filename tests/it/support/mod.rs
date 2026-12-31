@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod agent;
 pub mod fixture;
 pub mod studio;
 
@@ -77,8 +78,12 @@ impl Rig {
     }
 
     pub async fn start(&mut self) {
+        self.start_on(0).await;
+    }
+
+    pub async fn start_on(&mut self, port: u16) {
         let options = Options {
-            port: 0,
+            port,
             timing: self.timing,
             announce: |_| {},
         };
@@ -106,7 +111,7 @@ impl Rig {
 
     pub async fn cli(&self, request: Request) -> Result<Value, Problem> {
         let mut client = Client::connect(self.port(), &self.home).await?;
-        client.request(&request).await
+        client.ask(None, &request).await
     }
 
     pub async fn status(&self) -> Status {

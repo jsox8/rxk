@@ -4,7 +4,7 @@ use serde_json::Value;
 use crate::manifest::{InstancePath, digest, display_path};
 use crate::plan::{Change, Conflict, Kind, Observed};
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 pub const DEFAULT_PORT: u16 = 47880;
 pub const CONTROL_PAIRING: &str = "control";
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -23,9 +23,12 @@ pub enum Code {
     Conflict,
     Disconnected,
     Git,
+    ImportUnmapped,
+    InactiveWorktree,
     Interrupted,
     NoPrevious,
     NotRunning,
+    NotSynced,
     OutputMissing,
     Paused,
     Playtest,
@@ -38,6 +41,7 @@ pub enum Code {
     Unbound,
     Unsupported,
     Untrusted,
+    WorktreeNotBound,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +101,7 @@ impl std::error::Error for Problem {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ctx {
+    pub target: String,
     pub session: String,
     pub place: String,
     pub epoch: String,
@@ -112,6 +117,8 @@ pub struct Op {
     #[serde(rename = "c")]
     pub class: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
@@ -124,6 +131,7 @@ pub struct Op {
 pub enum OpKind {
     Create,
     Update,
+    Replace,
     Remove,
 }
 
@@ -132,6 +140,7 @@ impl From<Kind> for OpKind {
         match kind {
             Kind::Create => OpKind::Create,
             Kind::Update => OpKind::Update,
+            Kind::Replace => OpKind::Replace,
             Kind::Remove => OpKind::Remove,
         }
     }
@@ -152,6 +161,19 @@ pub struct Pairing {
     pub token: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetInfo {
+    pub name: String,
+    pub place_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scope {
+    pub anchors: Vec<InstancePath>,
+    pub paths: Vec<InstancePath>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Outbound {
@@ -166,13 +188,16 @@ pub enum Outbound {
     Welcome {
         proof: String,
         epoch: String,
-        generation: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pairing: Option<Pairing>,
     },
+    Choose {
+        targets: Vec<TargetInfo>,
+    },
     Snapshot {
         ctx: Ctx,
-        roots: Vec<InstancePath>,
+        #[serde(flatten)]
+        scope: Scope,
     },
     Stage {
         ctx: Ctx,
@@ -183,7 +208,8 @@ pub enum Outbound {
         ops: Vec<Op>,
         total: usize,
         label: String,
-        roots: Vec<InstancePath>,
+        #[serde(flatten)]
+        scope: Scope,
         full: bool,
     },
     State {
@@ -249,6 +275,8 @@ pub enum Inbound {
     Changed,
     Request {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
         request: Request,
     },
     Pong,
@@ -257,6 +285,7 @@ pub enum Inbound {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum Request {
+    Targets,
     Status,
     WorktreeList,
     Preview {
@@ -277,6 +306,18 @@ pub enum Request {
     Pause,
     Resume,
     Claim,
+    Locate {
+        directory: String,
+    },
+    Explain {
+        checkout: String,
+        path: String,
+    },
+    Ensure {
+        checkout: String,
+        #[serde(default)]
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,11 +402,78 @@ pub struct Status {
     pub switching_to: Option<CheckoutRef>,
     pub generation: u64,
     pub revision: u64,
+    #[serde(default)]
+    pub desired_revision: u64,
+    #[serde(default)]
+    pub verified_revision: Option<u64>,
+    #[serde(default)]
+    pub pending_paths: Vec<String>,
     pub paused: bool,
     pub build: BuildReport,
     pub writes: usize,
     pub problem: Option<Problem>,
     pub last_failure: Option<Problem>,
+    #[serde(default)]
+    pub notices: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathKind {
+    Output,
+    Removed,
+    BuildInput,
+    NotSynced,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trace {
+    pub path: String,
+    pub kind: PathKind,
+    pub instances: Vec<String>,
+    pub ambiguous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Explanation {
+    pub target: String,
+    pub place_id: Option<String>,
+    pub worktree_id: String,
+    pub active: bool,
+    pub session: Option<String>,
+    pub state: SyncState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(flatten)]
+    pub trace: Trace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Assurance {
+    Verified,
+    OutputVerified,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ensured {
+    pub target: String,
+    pub place_id: Option<String>,
+    pub workspace: String,
+    pub worktree_id: String,
+    pub generation: u64,
+    pub session: Option<String>,
+    pub epoch: String,
+    pub revision: u64,
+    pub build: BuildState,
+    pub state: Assurance,
+    pub paths: Vec<String>,
+    pub writes: usize,
+    pub results: Vec<Trace>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +490,8 @@ pub struct Preview {
     pub revision: u64,
     pub create: usize,
     pub update: usize,
+    #[serde(default)]
+    pub replace: usize,
     pub remove: usize,
     pub unchanged: usize,
     pub changes: Vec<PreviewChange>,
@@ -392,6 +502,8 @@ pub struct Preview {
     pub matching_paths: Vec<String>,
     pub conflicts: Vec<String>,
     pub build: BuildReport,
+    #[serde(default)]
+    pub notices: Vec<String>,
 }
 
 impl PreviewChange {

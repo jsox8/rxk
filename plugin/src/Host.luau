@@ -90,8 +90,12 @@ function Host.new(plugin: Plugin)
 			service = function(name: string): Instance?
 				return game:FindService(name)
 			end,
-			create = function(class: string): Instance
-				return Instance.new(class :: any)
+			create = function(class: string, runContext: string): Instance
+				local instance = Instance.new(class :: any)
+				if runContext ~= "" then
+					(instance :: any).RunContext = (Enum.RunContext :: any)[runContext]
+				end
+				return instance
 			end,
 			setSource = function(instance: Instance, source: string)
 				(instance :: any).Source = source

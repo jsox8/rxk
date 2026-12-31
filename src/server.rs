@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -11,11 +13,11 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
-use crate::home::{Home, random_hex};
+use crate::home::{Home, TargetState, random_hex};
 use crate::manifest::digest;
 use crate::protocol::{
-    CONTROL_PAIRING, Code, Inbound, MAX_MESSAGE_BYTES, Outbound, PROTOCOL, Pairing, Problem, Role,
-    hash_probes, proof, same_secret,
+    CONTROL_PAIRING, Code, Inbound, MAX_MESSAGE_BYTES, Outbound, PROTOCOL, Pairing, Problem,
+    Request as Asked, Role, SessionInfo, TargetInfo, hash_probes, proof, same_secret,
 };
 use crate::target::{Msg, Peer};
 
@@ -27,12 +29,17 @@ const OUTBOUND_QUEUE: usize = 64;
 const PAIRING_ATTEMPTS: u32 = 5;
 const PAIRING_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
+pub struct Route {
+    pub info: TargetInfo,
+    pub state_file: PathBuf,
+    pub inbox: mpsc::Sender<Msg>,
+}
+
 pub struct Gate {
     pub home: Home,
     pub epoch: String,
-    pub generation: u64,
     pub port: u16,
-    pub inbox: mpsc::Sender<Msg>,
+    pub routes: Vec<Route>,
     pub announce: fn(&str),
     code: Mutex<(String, u32)>,
     next_conn: AtomicU64,
@@ -51,21 +58,71 @@ impl Gate {
     pub fn new(
         home: Home,
         epoch: String,
-        generation: u64,
         port: u16,
-        inbox: mpsc::Sender<Msg>,
+        routes: Vec<Route>,
         announce: fn(&str),
     ) -> Self {
         Gate {
             home,
             epoch,
-            generation,
             port,
-            inbox,
+            routes,
             announce,
             code: Mutex::new((pairing_code(), 0)),
             next_conn: AtomicU64::new(1),
         }
+    }
+
+    fn targets(&self) -> Vec<TargetInfo> {
+        self.routes.iter().map(|route| route.info.clone()).collect()
+    }
+
+    fn named(&self, target: Option<&str>) -> Result<usize, Problem> {
+        let known = || {
+            let names: Vec<&str> = self.routes.iter().map(|r| r.info.name.as_str()).collect();
+            names.join(", ")
+        };
+        match target {
+            None if self.routes.len() == 1 => Ok(0),
+            None => Err(Problem::new(
+                Code::Config,
+                format!(
+                    "this repository has several targets; name one of: {}",
+                    known()
+                ),
+            )),
+            Some(name) => self
+                .routes
+                .iter()
+                .position(|route| route.info.name == name)
+                .ok_or_else(|| {
+                    Problem::new(
+                        Code::Config,
+                        format!("there is no target `{name}`; rxk is syncing: {}", known()),
+                    )
+                }),
+        }
+    }
+
+    fn route(&self, session: &SessionInfo) -> Option<usize> {
+        if self.routes.len() == 1 {
+            return Some(0);
+        }
+        let places = |route: &Route| route.info.place_id.as_ref() == Some(&session.place_id);
+        if let Some(index) = self.routes.iter().position(places) {
+            return Some(index);
+        }
+        let open = |route: &&Route| route.info.place_id.is_none();
+        let remembered = self.routes.iter().position(|route| {
+            open(&route)
+                && TargetState::saved_binding(&route.state_file).is_some_and(|binding| {
+                    binding.session == session.id && binding.place_id == session.place_id
+                })
+        });
+        remembered.or_else(|| {
+            let only = self.routes.iter().filter(open).count() == 1;
+            only.then(|| self.routes.iter().position(|route| open(&route)))?
+        })
     }
 
     pub fn code(&self) -> String {
@@ -195,26 +252,33 @@ async fn connection(stream: TcpStream, gate: &Gate) -> Option<()> {
     };
     send(&mut sink, &admitted.welcome).await?;
 
-    let conn = gate.next_conn.fetch_add(1, Ordering::Relaxed);
-    let (tx, mut outbound) = mpsc::channel(OUTBOUND_QUEUE);
-    let connected = Msg::Connected {
-        conn,
-        peer: admitted.peer,
-        tx,
-        claims_window: admitted.claims_window,
+    let mut link = Link {
+        gate,
+        conn: gate.next_conn.fetch_add(1, Ordering::Relaxed),
+        attached: None,
+        studio: None,
     };
-    gate.inbox.send(connected).await.ok()?;
+    let mut replies = VecDeque::new();
+    if let Peer::Studio(session) = admitted.peer {
+        replies.extend(link.place(session, admitted.claims_window).await?);
+    }
     let mut ping = tokio::time::interval(PING_EVERY);
-    loop {
+    'open: loop {
+        while let Some(reply) = replies.pop_front() {
+            if send(&mut sink, &reply).await.is_none() {
+                break 'open;
+            }
+        }
         tokio::select! {
-            message = outbound.recv() => match message {
+            message = link.next() => match message {
                 Some(message) => if send(&mut sink, &message).await.is_none() { break },
                 None => break,
             },
             message = receive(&mut source) => match message {
-                Some(Ok(message)) => {
-                    if gate.inbox.send(Msg::Inbound { conn, message }).await.is_err() { break }
-                }
+                Some(Ok(message)) => match link.accept(message).await {
+                    Some(answers) => replies.extend(answers),
+                    None => break,
+                },
                 Some(Err(problem)) => {
                     send(&mut sink, &Outbound::Rejected { problem }).await;
                     break;
@@ -224,9 +288,137 @@ async fn connection(stream: TcpStream, gate: &Gate) -> Option<()> {
             _ = ping.tick() => if send(&mut sink, &Outbound::Ping).await.is_none() { break },
         }
     }
-    let _ = gate.inbox.send(Msg::Disconnected { conn }).await;
+    link.detach().await;
     let _ = timeout(WRITE_LIMIT, sink.close()).await;
     Some(())
+}
+
+struct Link<'a> {
+    gate: &'a Gate,
+    conn: u64,
+    attached: Option<(usize, mpsc::Receiver<Outbound>)>,
+    studio: Option<SessionInfo>,
+}
+
+impl Link<'_> {
+    async fn next(&mut self) -> Option<Outbound> {
+        match &mut self.attached {
+            Some((_, outbound)) => outbound.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn attach(&mut self, index: usize, claims_window: bool) -> Option<()> {
+        if self.attached.as_ref().is_some_and(|(at, _)| *at == index) {
+            return Some(());
+        }
+        self.detach().await;
+        let (tx, outbound) = mpsc::channel(OUTBOUND_QUEUE);
+        let connected = Msg::Connected {
+            conn: self.conn,
+            peer: self.studio.clone().map_or(Peer::Cli, Peer::Studio),
+            tx,
+            claims_window,
+        };
+        self.gate.routes[index].inbox.send(connected).await.ok()?;
+        self.attached = Some((index, outbound));
+        Some(())
+    }
+
+    async fn detach(&mut self) {
+        if let Some((index, _)) = self.attached.take() {
+            let gone = Msg::Disconnected { conn: self.conn };
+            let _ = self.gate.routes[index].inbox.send(gone).await;
+        }
+    }
+
+    async fn forward(&mut self, message: Inbound) -> Option<()> {
+        let Some((index, _)) = &self.attached else {
+            return Some(());
+        };
+        let conn = self.conn;
+        let inbox = &self.gate.routes[*index].inbox;
+        inbox.send(Msg::Inbound { conn, message }).await.ok()
+    }
+
+    async fn place(
+        &mut self,
+        session: SessionInfo,
+        claims_window: bool,
+    ) -> Option<Option<Outbound>> {
+        let route = self.gate.route(&session);
+        self.studio = Some(session);
+        if let Some(index) = route {
+            self.attach(index, claims_window).await?;
+            return Some(None);
+        }
+        self.detach().await;
+        let targets = self.gate.targets();
+        Some(Some(Outbound::Choose { targets }))
+    }
+
+    async fn accept(&mut self, message: Inbound) -> Option<Option<Outbound>> {
+        match message {
+            Inbound::Request {
+                id,
+                target,
+                request,
+            } => {
+                let answer = |result: Result<_, Problem>| {
+                    let (result, error) = match result {
+                        Ok(value) => (Some(value), None),
+                        Err(problem) => (None, Some(problem)),
+                    };
+                    Some(Some(Outbound::Response {
+                        id: id.clone(),
+                        result,
+                        error,
+                    }))
+                };
+                if matches!(request, Asked::Targets) {
+                    return answer(Ok(serde_json::json!(self.gate.targets())));
+                }
+                let current = self.attached.as_ref().map(|(index, _)| *index);
+                let index = match (&self.studio, current, &target) {
+                    (Some(_), Some(index), None) => Ok(index),
+                    (Some(_), None, None) => Err(Problem::new(
+                        Code::Unbound,
+                        "choose a target for this window first",
+                    )),
+                    (Some(_), _, Some(_)) if !matches!(request, Asked::Claim) => Err(Problem::new(
+                        Code::Unbound,
+                        "a Studio window has only its own target",
+                    )),
+                    _ => self.gate.named(target.as_deref()),
+                };
+                match index {
+                    Ok(index) => self.attach(index, false).await?,
+                    Err(problem) => return answer(Err(problem)),
+                }
+                let request = Inbound::Request {
+                    id,
+                    target,
+                    request,
+                };
+                self.forward(request).await?;
+            }
+            Inbound::Mode { edit, place } => {
+                if let Some(studio) = &mut self.studio {
+                    let moved = studio.place_id != place;
+                    studio.edit = edit;
+                    studio.place_id.clone_from(&place);
+                    if moved && self.gate.routes.len() > 1 {
+                        self.detach().await;
+                        let session = self.studio.take()?;
+                        return self.place(session, false).await;
+                    }
+                }
+                self.forward(Inbound::Mode { edit, place }).await?;
+            }
+            message => self.forward(message).await?,
+        }
+        Some(None)
+    }
 }
 
 async fn admit(
@@ -331,7 +523,6 @@ async fn admit(
         welcome: Outbound::Welcome {
             proof: proof("daemon", &secret, &client_nonce, &nonce),
             epoch: gate.epoch.clone(),
-            generation: gate.generation,
             pairing,
         },
     }))

@@ -1,0 +1,17 @@
+{
+  "packages": {
+    "combat": { "root": "packages/combat", "output": "out" }
+  },
+  "targets": {
+    "lobby": {
+      "project": "apps/lobby/default.project.json",
+      "placeId": "100001",
+      "dependsOn": ["combat"]
+    },
+    "match": {
+      "project": "apps/match/default.project.json",
+      "placeId": "100002",
+      "dependsOn": ["combat"]
+    }
+  }
+}

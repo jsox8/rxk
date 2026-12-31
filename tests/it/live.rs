@@ -119,13 +119,50 @@ async fn invalid_files_block_with_their_path_and_recover() {
     fs::remove_file(extra).unwrap();
     rig.until("recovery", |s| s.state == SyncState::Verified)
         .await;
-    let init = write(&rig.fixture.main, "demo/Pack/init.luau", "return 0\n");
+    let data = write(&rig.fixture.main, "demo/Pack/data.json", "{}\n");
     let problem = rig.blocked().await;
     assert_eq!(problem.code, Code::Unsupported);
-    assert_eq!(problem.paths, ["demo/Pack/init.luau"]);
-    fs::remove_dir_all(init.parent().unwrap()).unwrap();
+    assert_eq!(problem.paths, ["demo/Pack/data.json"]);
+    fs::remove_dir_all(data.parent().unwrap()).unwrap();
     rig.until("recovery", |s| s.state == SyncState::Verified)
         .await;
+}
+
+#[tokio::test]
+async fn every_script_class_syncs_and_a_folder_can_become_a_script() {
+    let rig = on_main().await;
+    let main = &rig.fixture.main;
+    write(main, "demo/Boot.server.luau", "return 1\n");
+    write(main, "demo/Hud.client.luau", "return 2\n");
+    write(main, "demo/Pack/Child.luau", "return 3\n");
+    rig.until_source("Pack/Child", "return 3\n").await;
+    rig.until_source("Boot", "return 1\n").await;
+    rig.until_source("Hud", "return 2\n").await;
+    let class = |name: &str| rig.studio.find(name).unwrap().class;
+    assert_eq!(class("Boot"), "Script");
+    assert_eq!(class("Hud"), "LocalScript");
+    assert_eq!(class("Pack"), "Folder");
+
+    let child = rig.studio.find("Pack/Child").unwrap();
+    let init = write(main, "demo/Pack/init.luau", "return 4\n");
+    rig.until_source("Pack", "return 4\n").await;
+    assert_eq!(class("Pack"), "ModuleScript");
+    assert_eq!(rig.studio.find("Pack/Child").unwrap().id, child.id);
+    fs::remove_file(init).unwrap();
+    rig.until("the folder again", |_| class("Pack") == "Folder")
+        .await;
+    rig.settled().await;
+
+    rig.studio.edit("Boot", "return 'mine'\n");
+    fs::rename(
+        main.join("demo/Boot.server.luau"),
+        main.join("demo/Boot.luau"),
+    )
+    .unwrap();
+    let problem = rig.blocked().await;
+    assert_eq!(problem.code, Code::Conflict);
+    assert_eq!(class("Boot"), "Script");
+    assert_eq!(rig.studio.source("Boot").unwrap(), "return 'mine'\n");
 }
 
 #[tokio::test]

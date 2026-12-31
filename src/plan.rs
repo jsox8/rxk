@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{InstancePath, Manifest, Node};
+use crate::manifest::{InstancePath, Manifest, Node, Versions};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
@@ -18,6 +18,7 @@ pub struct Change {
 pub enum Kind {
     Create,
     Update,
+    Replace,
     Remove,
 }
 
@@ -25,6 +26,7 @@ impl Change {
     pub fn kind(&self) -> Kind {
         match (&self.before, &self.after) {
             (None, _) => Kind::Create,
+            (Some(before), Some(after)) if before.class != after.class => Kind::Replace,
             (Some(_), Some(_)) => Kind::Update,
             (Some(_), None) => Kind::Remove,
         }
@@ -119,6 +121,10 @@ impl Plan {
     pub fn count(&self, kind: Kind) -> usize {
         self.changes.iter().filter(|c| c.kind() == kind).count()
     }
+
+    pub fn only_adds(&self) -> bool {
+        self.count(Kind::Remove) + self.count(Kind::Replace) == 0
+    }
 }
 
 pub fn apply_changes(owned: &mut Manifest, changes: &[Change]) {
@@ -128,6 +134,18 @@ pub fn apply_changes(owned: &mut Manifest, changes: &[Change]) {
             None => owned.0.remove(&change.path),
         };
     }
+}
+
+pub fn still_held(earlier: &Versions, actual: &Snapshot) -> Vec<Change> {
+    let held = |(path, versions): (&InstancePath, &Vec<Node>)| {
+        let node = versions.iter().find(|n| actual.holds(path, Some(n)))?;
+        Some(Change {
+            path: path.clone(),
+            before: Some(node.clone()),
+            after: None,
+        })
+    };
+    earlier.iter().filter_map(held).collect()
 }
 
 pub fn plan(
@@ -212,14 +230,9 @@ pub fn plan(
                 };
                 record.0.insert(path.clone(), node.clone());
             }
-            (Some(node), _) if found.class != node.class.name() => conflict(
-                path,
-                &format!(
-                    "replacing a {} with a {} is not supported; remove it in Studio first",
-                    found.class,
-                    node.class.name()
-                ),
-            ),
+            (Some(node), Some(before)) if before.class != node.class && found.decorated => {
+                conflict(path, "attributes or tags were added in Studio");
+            }
             (Some(node), Some(before)) => {
                 plan.owned_now.0.insert(path.clone(), (*before).clone());
                 plan.changes.push(Change {
@@ -303,6 +316,52 @@ pub fn classify(changes: &[Change], actual: &Snapshot) -> Interrupted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reopened_place_is_brought_forward_from_versions_rxk_wrote() {
+        let owned = manifest(&[("R/A", module("3")), ("R/B", module("b"))]);
+        let removed = manifest(&[("R/Gone", module("g2"))]);
+        let earlier: Versions = [
+            (path("R/A"), vec![module("1"), module("2")]),
+            (path("R/Gone"), vec![module("g1"), module("g2")]),
+            (path("R/Mine"), vec![module("m1")]),
+        ]
+        .into();
+        let desired = manifest(&[("R/A", module("4")), ("R/B", module("b"))]);
+        let studio = |a: &str| {
+            let nodes = vec![
+                observed("R/A", "ModuleScript", Some(a)),
+                observed("R/Gone", "ModuleScript", Some("g1")),
+                observed("R/Mine", "ModuleScript", Some("by hand")),
+            ];
+            Snapshot::new(nodes, Vec::new())
+        };
+        let replan = |actual: &Snapshot| {
+            let held = still_held(&earlier, actual);
+            plan(&owned, &removed, &held, actual, &desired)
+        };
+
+        let forward = replan(&studio("1"));
+        assert!(forward.conflicts.is_empty(), "{:?}", forward.conflicts);
+        let kinds: Vec<_> = forward
+            .changes
+            .iter()
+            .map(|c| (&c.path, c.kind()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (&path("R/A"), Kind::Update),
+                (&path("R/B"), Kind::Create),
+                (&path("R/Gone"), Kind::Remove),
+            ]
+        );
+        assert_eq!(forward.owned_now.0[&path("R/A")], module("1"));
+
+        let edited = replan(&studio("by hand"));
+        assert_eq!(edited.conflicts.len(), 1);
+        assert_eq!(edited.conflicts[0].path, path("R/A"));
+    }
 
     fn path(name: &str) -> InstancePath {
         name.split('/').map(String::from).collect()
@@ -470,13 +529,32 @@ mod tests {
             ],
             vec![],
         );
-        let desired = manifest(&[("R/A", module("1")), ("R/C", Node::folder())]);
+        let desired = manifest(&[
+            ("R/A", module("1")),
+            ("R/B", Node::folder()),
+            ("R/C", Node::folder()),
+        ]);
         assert_eq!(
             plan(&owned, &Manifest::default(), &[], &snapshot, &desired)
                 .conflicts
                 .len(),
             3
         );
+    }
+
+    #[test]
+    fn an_owned_unchanged_instance_can_change_class() {
+        let owned = manifest(&[("R/A", Node::folder()), ("R/A/B", module("1"))]);
+        let desired = manifest(&[("R/A", module("init")), ("R/A/B", module("1"))]);
+        let none = Manifest::default();
+        let swap = plan(&owned, &none, &[], &Snapshot::assume(&owned), &desired);
+        assert!(swap.conflicts.is_empty());
+        assert_eq!((swap.count(Kind::Replace), swap.unchanged), (1, 1));
+        assert!(!swap.only_adds());
+
+        let edited = Snapshot::new(vec![observed("R/A", "ModuleScript", Some("mine"))], vec![]);
+        let back = plan(&desired, &none, &[], &edited, &owned);
+        assert_eq!(back.conflicts.len(), 1);
     }
 
     #[test]

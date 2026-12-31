@@ -10,20 +10,22 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{WebSocketStream, client_async};
 
-use crate::config::Config;
+use crate::config::{Config, Mapping};
 use crate::daemon::{Daemon, Options};
 use crate::git::Repository;
 use crate::home::{Home, random_hex};
+use crate::mcp;
 use crate::protocol::{
-    BuildState, CONTROL_PAIRING, CheckoutInfo, Code, DEFAULT_PORT, Inbound, OpKind, Outbound,
-    PROTOCOL, Preview, Problem, Request, Role, Status, SyncState, proof, same_secret,
+    BuildState, CONTROL_PAIRING, CheckoutInfo, Code, DEFAULT_PORT, Explanation, Inbound, OpKind,
+    Outbound, PROTOCOL, PathKind, Preview, Problem, Request, Role, Status, SyncState, TargetInfo,
+    proof, same_secret,
 };
 use crate::target::Timing;
 
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "\
-Usage: rxk <command> [--json]
+Usage: rxk <command> [--target <name>] [--json]
 
   dev                           Run the sync service for this repository
   trust [<checkout>...]         Approve rxk.json, and checkouts that may run its build
@@ -34,9 +36,14 @@ Usage: rxk <command> [--json]
   switch <checkout> --take-over <token>
                                 Also manage the matching scripts that the preview listed
   sync [--wait]                 Reconcile the active checkout
+  explain <file>                Show where a file ends up in Studio, or why it does not
   pause | resume | retry        Control syncing
+  mcp                           Serve AI agents over stdio; needs a running `rxk dev`
   plugin build [<file>]         Write the Studio plugin (default dist/rxk.rbxmx)
   version
+
+With several targets in rxk.json, commands that change something need --target.
+status, worktree list and explain cover every target when it is left out.
 
 Environment: RXK_PORT, RXK_HOME";
 
@@ -57,12 +64,17 @@ fn say(text: &str) {
 
 pub async fn run(arguments: &[String]) -> ExitCode {
     let json = arguments.iter().any(|argument| argument == "--json");
-    let words: Vec<&str> = arguments
+    let mut words: Vec<&str> = arguments
         .iter()
         .map(String::as_str)
         .filter(|argument| *argument != "--json")
         .collect();
-    match dispatch(&words, json).await {
+    let target = take_target(&mut words);
+    let done = match target {
+        Ok(target) => dispatch(&words, target, json).await,
+        Err(failure) => Err(failure),
+    };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Usage(message)) => {
             eprintln!("{message}\n\n{USAGE}");
@@ -79,7 +91,19 @@ pub async fn run(arguments: &[String]) -> ExitCode {
     }
 }
 
-async fn dispatch(words: &[&str], json: bool) -> Result<(), Failure> {
+fn take_target<'a>(words: &mut Vec<&'a str>) -> Result<Option<&'a str>, Failure> {
+    let Some(at) = words.iter().position(|word| *word == "--target") else {
+        return Ok(None);
+    };
+    words.remove(at);
+    if at < words.len() && !words[at].starts_with('-') {
+        Ok(Some(words.remove(at)))
+    } else {
+        Err(Failure::Usage("--target needs a name from rxk.json".into()))
+    }
+}
+
+async fn dispatch(words: &[&str], target: Option<&str>, json: bool) -> Result<(), Failure> {
     let request = match words {
         [] | ["help" | "--help" | "-h"] => {
             say(USAGE);
@@ -90,6 +114,7 @@ async fn dispatch(words: &[&str], json: bool) -> Result<(), Failure> {
             return Ok(());
         }
         ["dev"] => return dev().await,
+        ["mcp"] => return Ok(mcp::serve(port()?, Home::from_env()?).await?),
         ["trust", ids @ ..] => return trust(ids).await,
         ["plugin", "build"] => return build_plugin(Path::new("dist/rxk.rbxmx")),
         ["plugin", "build", file] => return build_plugin(Path::new(file)),
@@ -101,6 +126,10 @@ async fn dispatch(words: &[&str], json: bool) -> Result<(), Failure> {
         ["resume"] => Request::Resume,
         ["retry"] => Request::Retry,
         ["switch", options @ ..] => switch_request(options)?,
+        ["explain", file] => Request::Explain {
+            checkout: String::new(),
+            path: here()?.join(file).display().to_string(),
+        },
         _ => {
             return Err(Failure::Usage(format!(
                 "unknown command: {}",
@@ -109,16 +138,66 @@ async fn dispatch(words: &[&str], json: bool) -> Result<(), Failure> {
         }
     };
     let home = Home::from_env()?;
-    let result = Client::connect(port()?, &home)
-        .await?
-        .request(&request)
-        .await?;
+    let mut client = Client::connect(port()?, &home).await?;
+    let covers_all = matches!(
+        request,
+        Request::Status | Request::WorktreeList | Request::Explain { .. }
+    );
+    if !covers_all || target.is_some() {
+        let request = located(&mut client, target, request).await?;
+        let result = client.ask(target, &request).await?;
+        if json {
+            say(&result.to_string());
+        } else {
+            print_result(&request, result)?;
+        }
+        return Ok(());
+    }
+    let targets = client.targets().await?;
+    let first = targets.first().map(|target| target.name.as_str());
+    let request = located(&mut client, first, request).await?;
+    let mut results = Vec::new();
+    for target in &targets {
+        results.push(client.ask(Some(&target.name), &request).await?);
+    }
     if json {
-        say(&result.to_string());
-    } else {
+        let one = results.len() == 1;
+        say(&if one {
+            results.remove(0)
+        } else {
+            Value::Array(results)
+        }
+        .to_string());
+        return Ok(());
+    }
+    for (index, (target, result)) in targets.iter().zip(results).enumerate() {
+        if targets.len() > 1 {
+            say(&format!(
+                "{}{}:",
+                if index > 0 { "\n" } else { "" },
+                target.name
+            ));
+        }
         print_result(&request, result)?;
     }
     Ok(())
+}
+
+async fn located(
+    client: &mut Client,
+    target: Option<&str>,
+    request: Request,
+) -> Result<Request, Problem> {
+    let Request::Explain { path, .. } = request else {
+        return Ok(request);
+    };
+    let directory = here()?.display().to_string();
+    let found = client.ask(target, &Request::Locate { directory }).await?;
+    let checkout: CheckoutInfo = serde_json::from_value(found).map_err(|_| unreadable())?;
+    Ok(Request::Explain {
+        checkout: checkout.id,
+        path,
+    })
 }
 
 fn switch_request(options: &[&str]) -> Result<Request, Failure> {
@@ -191,9 +270,9 @@ async fn dev() -> Result<(), Failure> {
         Err(problem) => return Err(problem.into()),
     };
     say(&format!(
-        "rxk {} syncing `{}` on 127.0.0.1:{}\nrepository   {}\npairing code {} (only for a plugin that is not paired yet)",
+        "rxk {} syncing {} on 127.0.0.1:{}\nrepository   {}\npairing code {} (only for a plugin that is not paired yet)",
         env!("CARGO_PKG_VERSION"),
-        daemon.config.target,
+        names(daemon.config.targets.iter().map(|target| &target.name)),
         daemon.port,
         daemon.repository.key(),
         daemon.pairing_code(),
@@ -208,14 +287,19 @@ async fn dev() -> Result<(), Failure> {
     Ok(())
 }
 
+fn names<'a>(targets: impl Iterator<Item = &'a String>) -> String {
+    let quoted: Vec<String> = targets.map(|name| format!("`{name}`")).collect();
+    quoted.join(", ")
+}
+
 async fn already_running(port: u16, home: &Home, problem: Problem) -> Result<(), Failure> {
     let Ok(mut client) = Client::connect(port, home).await else {
         return Err(problem.into());
     };
-    let status = client.request(&Request::Status).await?;
+    let targets = client.targets().await?;
     say(&format!(
-        "rxk is already running on port {port} for target `{}`. Use `rxk worktree list` and `rxk switch`.",
-        status["target"].as_str().unwrap_or("unknown")
+        "rxk is already running on port {port} for {}. Use `rxk worktree list` and `rxk switch`.",
+        names(targets.iter().map(|target| &target.name))
     ));
     Ok(())
 }
@@ -238,15 +322,26 @@ async fn trust(ids: &[&str]) -> Result<(), Failure> {
         checkouts.iter().map(|c| c.id.clone()).collect(),
     );
     home.save_trust(&trust)?;
-    say(&format!("Approved target `{}`", config.target));
-    for root in &config.roots {
-        say(&format!("  {} -> {}", root.path, root.instance.join(".")));
+    for target in &config.targets {
+        let place = target.place_id.as_deref().unwrap_or("any place");
+        say(&format!("Approved target `{}` ({place})", target.name));
+        match &target.mapping {
+            Mapping::Project(file) => say(&format!("  mapped by {file}")),
+            Mapping::Roots(roots) => {
+                for root in roots {
+                    say(&format!("  {} -> {}", root.path, root.instance.join(".")));
+                }
+            }
+        }
+        for step in &target.steps {
+            let command = step.command.join(" ");
+            say(&format!("  build {}: {command}", step.name));
+        }
     }
-    if let Some(build) = &config.build {
-        say(&format!("  build: {}", build.command.join(" ")));
+    if config.targets.iter().any(|target| !target.steps.is_empty()) {
         for checkout in &checkouts {
             say(&format!(
-                "  may build: {} {} ({})",
+                "May build: {} {} ({})",
                 checkout.id,
                 checkout.label(),
                 checkout.path.display()
@@ -336,10 +431,16 @@ impl Client {
         }
     }
 
-    pub async fn request(&mut self, request: &Request) -> Result<Value, Problem> {
+    pub async fn targets(&mut self) -> Result<Vec<TargetInfo>, Problem> {
+        let targets = self.ask(None, &Request::Targets).await?;
+        serde_json::from_value(targets).map_err(|_| unreadable())
+    }
+
+    pub async fn ask(&mut self, target: Option<&str>, request: &Request) -> Result<Value, Problem> {
         let id = random_hex(4);
         self.send(&Inbound::Request {
             id: id.clone(),
+            target: target.map(String::from),
             request: request.clone(),
         })
         .await?;
@@ -382,6 +483,10 @@ impl Client {
     }
 }
 
+pub fn unreadable() -> Problem {
+    Problem::new(Code::Protocol, "rxk sent an unreadable answer")
+}
+
 fn lost() -> Problem {
     Problem::new(Code::Disconnected, "the connection to rxk was lost")
 }
@@ -400,7 +505,7 @@ fn print_problem(problem: &Problem) {
 }
 
 fn print_result(request: &Request, result: Value) -> Result<(), Problem> {
-    let unreadable = |_| Problem::new(Code::Protocol, "rxk sent an unreadable answer");
+    let unreadable = |_| unreadable();
     match request {
         Request::WorktreeList => {
             let worktrees: Vec<CheckoutInfo> =
@@ -412,6 +517,10 @@ fn print_result(request: &Request, result: Value) -> Result<(), Problem> {
         Request::Preview { .. } => {
             let preview: Preview = serde_json::from_value(result).map_err(unreadable)?;
             say(describe_preview(&preview).trim_end());
+        }
+        Request::Explain { .. } => {
+            let explanation: Explanation = serde_json::from_value(result).map_err(unreadable)?;
+            say(&describe_explanation(&explanation));
         }
         _ => {
             let status: Status = serde_json::from_value(result).map_err(unreadable)?;
@@ -453,10 +562,17 @@ fn describe_preview(preview: &Preview) -> String {
         "{from} -> {}: {} create, {} update, {} remove, {} unchanged\n",
         preview.to.label, preview.create, preview.update, preview.remove, preview.unchanged
     );
+    if preview.replace > 0 {
+        text += &format!(
+            "{} (^) change class and keep their children\n",
+            preview.replace
+        );
+    }
     for change in &preview.changes {
         let mark = match change.kind {
             OpKind::Create => '+',
             OpKind::Update => '~',
+            OpKind::Replace => '^',
             OpKind::Remove => '-',
         };
         text += &format!("  {mark} {}\n", change.path);
@@ -474,6 +590,9 @@ fn describe_preview(preview: &Preview) -> String {
     if hidden > 0 {
         text += &format!("  ... and {hidden} more\n");
     }
+    for notice in &preview.notices {
+        text += &format!("note: {notice}\n");
+    }
     if preview.matching > 0 {
         text += &format!(
             "{} (=) already in Studio and identical, but not managed by rxk\n",
@@ -489,8 +608,37 @@ fn describe_preview(preview: &Preview) -> String {
     text
 }
 
-fn describe_status(status: &Status) -> String {
-    let state = match status.state {
+fn describe_explanation(explanation: &Explanation) -> String {
+    let trace = &explanation.trace;
+    let kind = match trace.kind {
+        PathKind::Output => "synced",
+        PathKind::Removed => "synced, but the file is gone",
+        PathKind::BuildInput => "build input",
+        PathKind::NotSynced => "not synced",
+    };
+    let mut text = format!("{kind}: {}", trace.path);
+    if let Some(note) = &trace.note {
+        text += &format!("\n  {note}");
+    }
+    if let Some(package) = &explanation.package {
+        text += &format!("\n  package   {package}");
+    }
+    for instance in &trace.instances {
+        text += &format!("\n  instance  {instance}");
+    }
+    let place = explanation.place_id.as_deref().unwrap_or("any");
+    text += &format!(
+        "\n  place     {place}, {}",
+        describe_state(explanation.state)
+    );
+    if !explanation.active {
+        text += "\n  Studio shows another checkout, so this file is not in it";
+    }
+    text
+}
+
+fn describe_state(state: SyncState) -> &'static str {
+    match state {
         SyncState::Disconnected => "disconnected",
         SyncState::Unbound => "waiting for a window to be chosen",
         SyncState::Paused => "paused",
@@ -501,14 +649,18 @@ fn describe_status(status: &Status) -> String {
         SyncState::Switching => "switching",
         SyncState::Blocked => "blocked",
         SyncState::Verified => "verified",
-    };
+    }
+}
+
+fn describe_status(status: &Status) -> String {
     let checkout = |reference: &Option<crate::protocol::CheckoutRef>| {
         reference
             .as_ref()
             .map_or("none".into(), |c| format!("{} ({})", c.label, c.id))
     };
     let mut text = format!(
-        "state     {state}\nplace     {}\nactive    {}\nprevious  {}\nrevision  {}",
+        "state     {}\nplace     {}\nactive    {}\nprevious  {}\nrevision  {}",
+        describe_state(status.state),
         status.place.as_deref().unwrap_or("not connected"),
         checkout(&status.active),
         checkout(&status.previous),
@@ -519,6 +671,9 @@ fn describe_status(status: &Status) -> String {
         if let Some(action) = &problem.action {
             text += &format!("\n          {action}");
         }
+    }
+    for notice in &status.notices {
+        text += &format!("\nnote      {notice}");
     }
     text
 }

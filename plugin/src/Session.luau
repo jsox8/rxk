@@ -38,7 +38,7 @@ export type Host = {
 	isEdit: () -> boolean,
 }
 
-local PROTOCOL = 1
+local PROTOCOL = 2
 local MAX_RETRY_DELAY = 3
 local SILENCE_LIMIT = 30
 local NODES_PER_MESSAGE = 1000
@@ -60,8 +60,9 @@ function Session.new(host: Host, tree: any, onUpdate: (any) -> ())
 		stopped = false,
 		sleeping = nil :: thread?,
 		connection = nil :: Connection?,
+		targets = nil :: { any }?,
 		epoch = nil :: string?,
-		generation = 0,
+		generations = {} :: { [string]: number },
 		stagedOp = nil :: string?,
 		staged = {} :: { any },
 		queue = {} :: { { connection: Connection, message: Message } },
@@ -177,6 +178,7 @@ function Session.connectOnce(self: Session, secret: string, pairingId: string?):
 
 	self.status = nil
 	self.window = nil
+	self.targets = nil
 	self.staged = {}
 	self.stagedOp = nil
 	local requests = self.requests
@@ -218,7 +220,14 @@ function Session.receive(self: Session, connection: Connection, text: string)
 		self:close(connection)
 	elseif kind == "ping" then
 		self:send(connection, { t = "pong" })
+	elseif kind == "choose" then
+		self.targets = message.targets
+		self.status = nil
+		self.window = nil
+		self.worktrees = {}
+		self.onUpdate(self)
 	elseif kind == "state" then
+		self.targets = nil
 		self.status = message.status
 		self.window = message.window
 		self.worktrees = message.worktrees
@@ -277,11 +286,9 @@ function Session.welcome(self: Session, connection: Connection, message: Message
 		self.host.savePairing(message.pairing)
 		self.code = nil
 	end
-	if self.epoch == message.epoch then
-		self.generation = math.max(self.generation, message.generation)
-	else
+	if self.epoch ~= message.epoch then
 		self.epoch = message.epoch
-		self.generation = message.generation
+		self.generations = {}
 	end
 	connection.welcomed = true
 	self.notice = nil
@@ -307,7 +314,7 @@ function Session.studioChanged(self: Session)
 	end
 end
 
-function Session.request(self: Session, request: Message, answer: (any, any) -> ())
+function Session.request(self: Session, request: Message, answer: (any, any) -> (), target: string?)
 	local connection = self.connection
 	if not connection or not connection.open or not connection.welcomed then
 		answer(nil, { code = "disconnected", message = "rxk is not connected." })
@@ -316,7 +323,7 @@ function Session.request(self: Session, request: Message, answer: (any, any) -> 
 	self.nextRequest += 1
 	local id = tostring(self.nextRequest)
 	self.requests[id] = answer
-	self:send(connection, { t = "request", id = id, request = request })
+	self:send(connection, { t = "request", id = id, target = target, request = request })
 end
 
 function Session.enqueue(self: Session, connection: Connection, message: Message)
@@ -359,7 +366,7 @@ end
 function Session.refusal(self: Session, ctx: any): string?
 	if ctx.session ~= self.host.sessionId or ctx.epoch ~= self.epoch then
 		return "this message belongs to another session"
-	elseif ctx.generation < self.generation then
+	elseif ctx.generation < (self.generations[ctx.target] or 0) then
 		return "a newer switch has replaced this message"
 	elseif ctx.place ~= self.host.placeId() then
 		return "the place in this window changed"
@@ -374,10 +381,10 @@ function Session.operate(self: Session, connection: Connection, message: Message
 		self:fail(connection, ctx, refusal, {}, true)
 		return
 	end
-	self.generation = ctx.generation
+	self.generations[ctx.target] = ctx.generation
 
 	if message.t == "snapshot" then
-		local nodes, conflicts = self.tree.snapshot(self.host.editor, message.roots)
+		local nodes, conflicts = self.tree.snapshot(self.host.editor, message)
 		self:sendNodes(connection, ctx, nodes, conflicts)
 		return
 	end
@@ -407,7 +414,7 @@ function Session.operate(self: Session, connection: Connection, message: Message
 	if not outcome.ok then
 		self:fail(connection, ctx, outcome.reason, outcome.conflicts, outcome.restored)
 	elseif message.full then
-		local nodes, conflicts = self.tree.snapshot(self.host.editor, message.roots)
+		local nodes, conflicts = self.tree.snapshot(self.host.editor, message)
 		self:sendNodes(connection, ctx, nodes, conflicts)
 	else
 		self:sendNodes(connection, ctx, self.tree.readback(self.host.editor, ops), {})

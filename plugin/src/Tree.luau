@@ -4,8 +4,9 @@ export type Path = { string }
 
 export type Op = {
 	p: Path,
-	kind: "create" | "update" | "remove",
+	kind: "create" | "update" | "replace" | "remove",
 	c: string,
+	was: string?,
 	before: string?,
 	after: string?,
 	source: string?,
@@ -18,7 +19,7 @@ export type Conflict = { p: Path, reason: string }
 export type Editor = {
 	hash: (string) -> string,
 	service: (string) -> Instance?,
-	create: (string) -> Instance,
+	create: (class: string, runContext: string) -> Instance,
 	setSource: (Instance, string) -> (),
 	getSource: (Instance) -> string,
 	updateSource: (Instance, (string) -> string?) -> (),
@@ -32,7 +33,9 @@ type Index = (Path) -> { Instance }
 
 type Placed = { [string]: Instance }
 
-type Entry = { op: Op, instance: Instance, parent: Instance?, source: string? }
+export type Scope = { anchors: { Path }, paths: { Path } }
+
+type Entry = { op: Op, instance: Instance, parent: Instance?, source: string?, replacement: Instance? }
 
 local MAX_REPORTED_CONFLICTS = 200
 
@@ -68,6 +71,20 @@ end
 
 local function isScript(instance: Instance): boolean
 	return instance:IsA("LuaSourceContainer")
+end
+
+local function classOf(instance: Instance): string
+	if instance:IsA("BaseScript") then
+		local context = (instance :: any).RunContext.Name
+		if context ~= "Legacy" then
+			return `{instance.ClassName}:{context}`
+		end
+	end
+	return instance.ClassName
+end
+
+local function classBefore(op: Op): string
+	return op.was or op.c
 end
 
 local function isDecorated(instance: Instance): boolean
@@ -117,11 +134,11 @@ local function holds(editor: Editor, index: Index, path: Path, class: string?, d
 	if class == nil then
 		return #found == 0
 	end
-	return #found == 1 and found[1].ClassName == class and digestOf(editor, found[1]) == digest
+	return #found == 1 and classOf(found[1]) == class and digestOf(editor, found[1]) == digest
 end
 
 local function holdsBefore(editor: Editor, index: Index, op: Op): boolean
-	return holds(editor, index, op.p, if op.kind == "create" then nil else op.c, op.before)
+	return holds(editor, index, op.p, if op.kind == "create" then nil else classBefore(op), op.before)
 end
 
 local function holdsAfter(editor: Editor, index: Index, op: Op): boolean
@@ -132,37 +149,43 @@ local function describe(instance: Instance, path: Path, editor: Editor): Node
 	local readable = utf8.len(path[#path]) ~= nil
 	return {
 		p = if readable then path else append(parentOf(path), "\u{FFFD}"),
-		c = instance.ClassName,
+		c = classOf(instance),
 		d = digestOf(editor, instance),
 		x = if isDecorated(instance) then true else nil,
 	}
 end
 
-function Tree.snapshot(editor: Editor, roots: { Path }): ({ Node }, { Conflict })
+local function canHoldScripts(instance: Instance, path: Path): boolean
+	return #path == 1 or instance:IsA("Folder") or instance:IsA("StarterPlayerScripts")
+end
+
+function Tree.snapshot(editor: Editor, scope: Scope): ({ Node }, { Conflict })
 	local nodes: { Node } = {}
 	local conflicts: { Conflict } = {}
 
-	local function walk(parent: Instance, path: Path)
-		for _, child in parent:GetChildren() do
-			local childPath = append(path, child.Name)
-			table.insert(nodes, describe(child, childPath, editor))
-			if child:IsA("Folder") or isScript(child) then
-				walk(child, childPath)
+	local function walk(instance: Instance, path: Path)
+		table.insert(nodes, describe(instance, path, editor))
+		if instance:IsA("Folder") or isScript(instance) then
+			for _, child in instance:GetChildren() do
+				walk(child, append(path, child.Name))
 			end
 		end
 	end
 
 	local index = newIndex(editor)
-	for _, root in roots do
-		local found = index(root)
-		if #found == 1 and found[1].ClassName == "Folder" then
-			walk(found[1], root)
-		else
+	for _, anchor in scope.anchors do
+		local found = index(anchor)
+		if #found ~= 1 or not canHoldScripts(found[1], anchor) then
 			local reason = if #found == 0
 				then "create this Folder in Studio so rxk can manage it"
 				elseif #found > 1 then "several instances share this name in Studio"
 				else "the managed root must be a Folder"
-			table.insert(conflicts, { p = root, reason = reason })
+			table.insert(conflicts, { p = anchor, reason = reason })
+		end
+	end
+	for _, path in scope.paths do
+		for _, instance in index(path) do
+			walk(instance, path)
 		end
 	end
 	return nodes, conflicts
@@ -224,13 +247,15 @@ local function preflight(editor: Editor, ops: { Op }): ({ Conflict }, Placed)
 			creating[key(op.p)] = true
 		elseif #found == 0 then
 			block(op.p, "was removed in Studio since the last verified sync")
-		elseif found[1].ClassName ~= op.c or digestOf(editor, found[1]) ~= op.before then
+		elseif classOf(found[1]) ~= classBefore(op) or digestOf(editor, found[1]) ~= op.before then
 			block(op.p, "edited in Studio since the last verified sync")
-		elseif op.kind == "remove" then
+		elseif op.kind ~= "update" then
 			if isDecorated(found[1]) then
 				block(op.p, "attributes or tags were added in Studio")
 			end
-			checkDescendants(found[1], op.p)
+			if op.kind == "remove" then
+				checkDescendants(found[1], op.p)
+			end
 		end
 	end
 	return conflicts, placed
@@ -249,6 +274,22 @@ local function replaceSource(editor: Editor, instance: Instance, expected: strin
 	return replaced
 end
 
+local function build(editor: Editor, op: Op): Instance
+	local class, context = string.match(op.c, "^(%a+):?(%a*)$")
+	local instance = editor.create(class :: string, context :: string)
+	instance.Name = op.p[#op.p]
+	if op.source then
+		editor.setSource(instance, op.source)
+	end
+	return instance
+end
+
+local function moveChildren(from: Instance, to: Instance)
+	for _, child in from:GetChildren() do
+		child.Parent = to
+	end
+end
+
 local function perform(editor: Editor, op: Op, placed: Placed, journal: { Entry })
 	local name = op.p[#op.p]
 	local parent = placed[key(parentOf(op.p))]
@@ -256,11 +297,7 @@ local function perform(editor: Editor, op: Op, placed: Placed, journal: { Entry 
 		if not parent or parent:FindFirstChild(name) then
 			error(`{display(op.p)} was created or lost its parent in Studio during the sync`, 0)
 		end
-		local instance = editor.create(op.c)
-		instance.Name = name
-		if op.source then
-			editor.setSource(instance, op.source)
-		end
+		local instance = build(editor, op)
 		table.insert(journal, { op = op, instance = instance, parent = parent })
 		placed[key(op.p)] = instance
 		instance.Parent = parent
@@ -268,7 +305,12 @@ local function perform(editor: Editor, op: Op, placed: Placed, journal: { Entry 
 	end
 
 	local instance = placed[key(op.p)]
-	if instance.Parent ~= parent or instance.Name ~= name or digestOf(editor, instance) ~= op.before then
+	if
+		instance.Parent ~= parent
+		or instance.Name ~= name
+		or classOf(instance) ~= classBefore(op)
+		or digestOf(editor, instance) ~= op.before
+	then
 		error(`{display(op.p)} was edited in Studio during the sync`, 0)
 	end
 	if op.kind == "update" then
@@ -276,6 +318,16 @@ local function perform(editor: Editor, op: Op, placed: Placed, journal: { Entry 
 		if not replaceSource(editor, instance, op.before :: string, op.source :: string) then
 			error(`{display(op.p)} was edited in Studio during the sync`, 0)
 		end
+	elseif op.kind == "replace" then
+		if isDecorated(instance) then
+			error(`{display(op.p)} gained content in Studio during the sync`, 0)
+		end
+		local replacement = build(editor, op)
+		table.insert(journal, { op = op, instance = instance, parent = parent, replacement = replacement })
+		placed[key(op.p)] = replacement
+		moveChildren(instance, replacement)
+		instance.Parent = nil
+		replacement.Parent = parent
 	else
 		if #instance:GetChildren() > 0 or isDecorated(instance) then
 			error(`{display(op.p)} gained content in Studio during the sync`, 0)
@@ -294,6 +346,13 @@ local function undo(editor: Editor, entry: Entry)
 		end
 	elseif op.kind == "update" then
 		replaceSource(editor, instance, op.after :: string, entry.source :: string)
+	elseif op.kind == "replace" then
+		local replacement = entry.replacement :: Instance
+		if digestOf(editor, replacement) == op.after and not isDecorated(replacement) then
+			moveChildren(replacement, instance)
+			replacement.Parent = nil
+			instance.Parent = entry.parent
+		end
 	elseif instance.Parent == nil and not (entry.parent :: Instance):FindFirstChild(op.p[#op.p]) then
 		instance.Parent = entry.parent
 	end

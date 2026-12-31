@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,25 +8,31 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
+use crate::builds::{Builds, Proof, Proofs};
 use crate::compile;
-use crate::config::{Build, Config};
+use crate::config::{Config, Deployment, Mapping, Step as BuildStep};
+use crate::files::Files;
 use crate::git::{Checkout, Repository};
-use crate::home::{Binding, Home, TargetState, Transition};
-use crate::manifest::{Digest, Manifest, digest, display_path};
+use crate::home::{Binding, Home, TargetState, Transition, earlier, retire};
+use crate::manifest::{Digest, Manifest, Versions, digest, display_path, topmost};
 use crate::plan::{
     Change, Conflict, Interrupted, Kind, Observed, Plan, Snapshot, apply_changes, classify, plan,
+    still_held,
 };
 use crate::protocol::{
-    BuildReport, BuildState, CheckoutInfo, CheckoutRef, Code, Ctx, Inbound, Op, Outbound, Preview,
-    PreviewChange, Problem, Request, SessionInfo, Status, Step, SyncState, Window,
+    Assurance, BuildReport, BuildState, CheckoutInfo, CheckoutRef, Code, Ctx, Ensured, Explanation,
+    Inbound, Op, Outbound, Preview, PreviewChange, Problem, Request, Scope, SessionInfo, Status,
+    Step, SyncState, Window,
 };
-use crate::scan::{Frozen, Tree, check_root, missing_root};
-use crate::watch::Watch;
+use crate::scan::{Frozen, Tree, Unpopulated, is_packaged, is_within, missing_root};
+use crate::trace::{self, Found};
+use crate::watch::{Watch, Watchers};
 
 const STAGE_BYTES: usize = 512 * 1024;
 const MAX_QUEUED_JOBS: usize = 32;
 const MAX_PREVIEW_CHANGES: usize = 500;
 const MAX_PREPARE_ATTEMPTS: usize = 3;
+const MAX_PENDING_PATHS: usize = 20;
 
 pub enum Peer {
     Studio(SessionInfo),
@@ -100,6 +106,20 @@ enum Job {
         take_over: bool,
         caller: Caller,
     },
+    Locate {
+        directory: String,
+        caller: Caller,
+    },
+    Explain {
+        checkout: String,
+        path: String,
+        caller: Caller,
+    },
+    Ensure {
+        checkout: String,
+        paths: Vec<String>,
+        caller: Caller,
+    },
 }
 
 struct Listing {
@@ -130,15 +150,24 @@ struct Workspace {
     tree: Option<Tree>,
 }
 
-struct ProvenBuild {
-    inputs: Digest,
-    output: Digest,
+#[derive(Clone, Default)]
+pub struct Shared {
+    pub files: Files,
+    pub watchers: Watchers,
+    pub builds: Builds,
 }
 
-#[derive(Default)]
-struct BuildRecord {
-    report: BuildReport,
-    proven: Option<ProvenBuild>,
+pub struct Setup {
+    pub config: Config,
+    pub deployment: Deployment,
+    pub repository: Repository,
+    pub home: Home,
+    pub shared: Shared,
+    pub epoch: String,
+    pub timing: Timing,
+    pub state: TargetState,
+    pub state_file: PathBuf,
+    pub inbox: mpsc::Receiver<Msg>,
 }
 
 struct Goal {
@@ -149,10 +178,13 @@ struct Goal {
 
 pub struct Target {
     config: Config,
+    deployment: Deployment,
     repository: Repository,
     home: Home,
+    shared: Shared,
     state: TargetState,
     state_file: PathBuf,
+    earlier: Option<Versions>,
     epoch: String,
     timing: Timing,
     inbox: mpsc::Receiver<Msg>,
@@ -165,7 +197,8 @@ pub struct Target {
     switching: bool,
     workspace: Option<Workspace>,
     verified: Option<Manifest>,
-    builds: BTreeMap<String, BuildRecord>,
+    builds: BTreeMap<String, BuildReport>,
+    notices: Vec<String>,
     checkouts: Vec<(Checkout, Option<bool>)>,
     problem: Option<Problem>,
     last_failure: Option<Problem>,
@@ -200,26 +233,19 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 }
 
 impl Target {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        config: Config,
-        repository: Repository,
-        home: Home,
-        state: TargetState,
-        state_file: PathBuf,
-        epoch: String,
-        timing: Timing,
-        inbox: mpsc::Receiver<Msg>,
-    ) -> Self {
+    pub fn new(setup: Setup) -> Self {
         Target {
-            config,
-            repository,
-            home,
-            state,
-            state_file,
-            epoch,
-            timing,
-            inbox,
+            config: setup.config,
+            deployment: setup.deployment,
+            repository: setup.repository,
+            home: setup.home,
+            shared: setup.shared,
+            state: setup.state,
+            state_file: setup.state_file,
+            earlier: None,
+            epoch: setup.epoch,
+            timing: setup.timing,
+            inbox: setup.inbox,
             wake: Arc::new(Notify::new()),
             listings: mpsc::channel(MAX_QUEUED_JOBS),
             connections: BTreeMap::new(),
@@ -230,6 +256,7 @@ impl Target {
             workspace: None,
             verified: None,
             builds: BTreeMap::new(),
+            notices: Vec::new(),
             checkouts: Vec::new(),
             problem: None,
             last_failure: None,
@@ -244,15 +271,18 @@ impl Target {
 
     pub async fn run(mut self) {
         self.list(None);
+        let mut poll_at = None;
         loop {
             while let Some(job) = self.jobs.pop_front() {
                 self.perform(job).await;
                 self.step = None;
                 self.publish();
             }
-            let poll = self
-                .awaits_output()
-                .then(|| Instant::now() + self.timing.root_poll);
+            if self.awaits_output() {
+                poll_at.get_or_insert_with(|| Instant::now() + self.timing.root_poll);
+            } else {
+                poll_at = None;
+            }
             let wake = self.wake.clone();
             tokio::select! {
                 message = self.inbox.recv() => match message {
@@ -271,28 +301,33 @@ impl Target {
                     self.first_dirty = None;
                     self.jobs.push_back(Job::Live);
                 }
-                () = until(poll) => {
-                    if self.output_returned() {
+                () = until(poll_at) => {
+                    if self.output_returned().await {
                         self.enqueue_reconcile();
                     }
+                    poll_at = None;
                 }
             }
         }
     }
 
     fn awaits_output(&self) -> bool {
-        self.config.build.is_none()
+        !self.deployment.builds_everything
             && self.ready().is_ok()
             && matches!(&self.problem, Some(problem) if problem.code == Code::OutputMissing)
     }
 
-    fn output_returned(&self) -> bool {
+    async fn output_returned(&mut self) -> bool {
         let active = self.state.active.as_ref();
         let Some((checkout, _)) = self.checkouts.iter().find(|(c, _)| Some(&c.id) == active) else {
             return false;
         };
-        let scanned = Tree::scan(&checkout.path, &self.config.roots, None)
-            .and_then(|mut tree| self.freeze(&mut tree));
+        let base = checkout.path.clone();
+        let mapping = self.deployment.mapping.clone();
+        let files = self.shared.files.clone();
+        let scan = move || Tree::scan(&base, &mapping, &files, &mut BTreeSet::new());
+        let scanned = self.pump(blocking(scan)).await;
+        let scanned = scanned.and_then(|tree| self.freeze(&tree));
         !matches!(scanned, Err(problem) if problem.code == Code::OutputMissing)
     }
 
@@ -388,14 +423,14 @@ impl Target {
             .get(&conn)
             .and_then(|connection| connection.studio.clone())
             .ok_or_else(|| Problem::new(Code::Unbound, "only a Studio window can be selected"))?;
-        if let Some(expected) = &self.config.place_id
+        if let Some(expected) = &self.deployment.place_id
             && *expected != info.place_id
         {
             return Err(Problem::new(
                 Code::Unbound,
                 format!(
-                    "this target is approved for place {expected}, but this window has place {}",
-                    info.place_id
+                    "target `{}` is approved for place {expected}, but this window has place {}",
+                    self.deployment.name, info.place_id
                 ),
             ));
         }
@@ -403,6 +438,7 @@ impl Target {
             return Ok(());
         }
         self.unbind();
+        self.state.reopened = true;
         self.state.binding = Some(Binding {
             session: info.id,
             place_id: info.place_id,
@@ -459,7 +495,7 @@ impl Target {
                     self.enqueue_reconcile();
                 }
             }
-            Inbound::Request { id, request } => self.request(Caller { conn, id }, request),
+            Inbound::Request { id, request, .. } => self.request(Caller { conn, id }, request),
             Inbound::Hello { .. } | Inbound::Auth { .. } | Inbound::Pong => {}
         }
     }
@@ -520,6 +556,7 @@ impl Target {
             return self.respond(&caller, Err(busy()));
         }
         match request {
+            Request::Targets => {}
             Request::Status => {
                 let status = json!(self.status());
                 self.respond(&caller, Ok(status));
@@ -572,6 +609,19 @@ impl Target {
                 let result = self.claim(caller.conn).map(|()| json!(self.status()));
                 self.respond(&caller, result);
             }
+            Request::Locate { directory } => {
+                self.jobs.push_back(Job::Locate { directory, caller });
+            }
+            Request::Explain { checkout, path } => self.jobs.push_back(Job::Explain {
+                checkout,
+                path,
+                caller,
+            }),
+            Request::Ensure { checkout, paths } => self.jobs.push_back(Job::Ensure {
+                checkout,
+                paths,
+                caller,
+            }),
         }
     }
 
@@ -627,10 +677,7 @@ impl Target {
     }
 
     fn build_report(&self, id: &str) -> BuildReport {
-        self.builds
-            .get(id)
-            .map(|record| record.report.clone())
-            .unwrap_or_default()
+        self.builds.get(id).cloned().unwrap_or_default()
     }
 
     fn status(&self) -> Status {
@@ -652,8 +699,19 @@ impl Target {
             Some(_) => SyncState::Verified,
         };
         let active = self.state.active.as_deref();
+        let pending_paths = match (&self.state.pending, &self.problem) {
+            (Some(pending), _) => {
+                let paths = pending.changes.iter().take(MAX_PENDING_PATHS);
+                paths.map(|change| display_path(&change.path)).collect()
+            }
+            (None, Some(problem)) => {
+                let paths = problem.paths.iter().take(MAX_PENDING_PATHS);
+                paths.cloned().collect()
+            }
+            (None, None) => Vec::new(),
+        };
         Status {
-            target: self.config.target.clone(),
+            target: self.deployment.name.clone(),
             epoch: self.epoch.clone(),
             state,
             step: self.step,
@@ -665,27 +723,40 @@ impl Target {
             switching_to: self.switching_to.clone(),
             generation: self.state.generation,
             revision: self.state.revision,
+            desired_revision: self
+                .state
+                .pending
+                .as_ref()
+                .map_or(self.state.revision, |pending| pending.revision),
+            verified_revision: matches!(state, SyncState::Verified | SyncState::Idle)
+                .then_some(self.state.revision),
+            pending_paths,
             paused: self.state.paused,
             build: active.map(|id| self.build_report(id)).unwrap_or_default(),
             writes: self.writes,
             problem: self.problem.clone(),
             last_failure: self.last_failure.clone(),
+            notices: self.notices.clone(),
         }
     }
 
     fn worktrees(&self) -> Vec<CheckoutInfo> {
         self.checkouts
             .iter()
-            .map(|(checkout, dirty)| CheckoutInfo {
-                id: checkout.id.clone(),
-                label: checkout.label(),
-                path: checkout.path.display().to_string(),
-                dirty: *dirty,
-                build: self.build_report(&checkout.id),
-                active: self.state.active.as_ref() == Some(&checkout.id),
-                previous: self.state.previous.as_ref() == Some(&checkout.id),
-            })
+            .map(|(checkout, dirty)| self.describe_checkout(checkout, *dirty))
             .collect()
+    }
+
+    fn describe_checkout(&self, checkout: &Checkout, dirty: Option<bool>) -> CheckoutInfo {
+        CheckoutInfo {
+            id: checkout.id.clone(),
+            label: checkout.label(),
+            path: checkout.path.display().to_string(),
+            dirty,
+            build: self.build_report(&checkout.id),
+            active: self.state.active.as_ref() == Some(&checkout.id),
+            previous: self.state.previous.as_ref() == Some(&checkout.id),
+        }
     }
 
     fn publish(&mut self) {
@@ -788,6 +859,26 @@ impl Target {
                 self.last_failure = result.as_ref().err().cloned();
                 self.respond(&caller, result.map(|()| json!(self.status())));
             }
+            Job::Locate { directory, caller } => {
+                let result = self.locate(PathBuf::from(directory)).await;
+                self.respond(&caller, result.map(|checkout| json!(checkout)));
+            }
+            Job::Explain {
+                checkout,
+                path,
+                caller,
+            } => {
+                let result = self.explain(&checkout, &path).await;
+                self.respond(&caller, result.map(|explanation| json!(explanation)));
+            }
+            Job::Ensure {
+                checkout,
+                paths,
+                caller,
+            } => {
+                let result = self.ensure(&checkout, &paths).await;
+                self.respond(&caller, result.map(|ensured| json!(ensured)));
+            }
         }
     }
 
@@ -796,8 +887,11 @@ impl Target {
             Ok(()) => self.problem = None,
             Err(problem) => {
                 self.verified = None;
-                if problem.code == Code::OutputMissing {
-                    self.workspace = None;
+                if problem.code == Code::OutputMissing
+                    && !self.deployment.builds_everything
+                    && let Some(workspace) = self.workspace.take()
+                {
+                    self.shared.watchers.forget(&workspace.checkout.path);
                 }
                 let transient = matches!(
                     problem.code,
@@ -859,16 +953,16 @@ impl Target {
     }
 
     fn open(&self, checkout: Checkout) -> Result<Workspace, Problem> {
-        let watched: Vec<String> = match &self.config.build {
-            Some(build) => build.inputs.clone(),
-            None => {
-                for root in &self.config.roots {
-                    check_root(&checkout.path, root)?;
-                }
-                self.config.roots.iter().map(|r| r.path.clone()).collect()
+        let mut watched = self.inputs();
+        match &self.deployment.mapping {
+            Mapping::Project(file) => watched.push(file.clone()),
+            Mapping::Roots(roots) if watched.is_empty() => {
+                watched.extend(roots.iter().map(|root| root.path.clone()));
             }
-        };
-        let watch = Watch::start(&checkout.path, &watched, self.wake.clone())?;
+            Mapping::Roots(_) => {}
+        }
+        let wake = self.wake.clone();
+        let watch = self.shared.watchers.open(&checkout.path, &watched, wake)?;
         Ok(Workspace {
             checkout,
             watch,
@@ -876,62 +970,89 @@ impl Target {
         })
     }
 
-    async fn scan(&mut self, workspace: &mut Workspace) -> Result<Frozen, Problem> {
-        let base = workspace.checkout.path.clone();
-        let roots = self.config.roots.clone();
-        let previous = workspace.tree.take();
-        let (previous, scanned) = self
-            .pump(blocking(move || {
-                let scanned = Tree::scan(&base, &roots, previous.as_ref());
-                (previous, scanned)
-            }))
-            .await;
-        match scanned {
-            Ok(tree) => self.freeze(workspace.tree.insert(tree)),
-            Err(problem) => {
-                workspace.tree = previous;
-                Err(problem)
-            }
-        }
+    fn inputs(&self) -> Vec<String> {
+        let steps = self.deployment.steps.iter();
+        steps.flat_map(|step| step.inputs.clone()).collect()
     }
 
-    fn freeze(&self, tree: &mut Tree) -> Result<Frozen, Problem> {
-        let frozen = tree.freeze()?;
-        for root in &self.config.roots {
-            let populated = frozen
-                .manifest
-                .0
-                .iter()
-                .any(|(path, node)| node.digest.is_some() && path.starts_with(&root.instance));
-            if !populated {
-                return Err(Problem {
-                    message: format!("managed directory `{}` contains no scripts", root.path),
-                    ..missing_root(&root.path)
-                });
+    fn worth_watching(&self, seen: BTreeSet<String>) -> Vec<String> {
+        let steps = &self.deployment.steps;
+        let compiles_itself = steps.iter().any(|step| step.output.is_none());
+        let is_built = |path: &str| {
+            let outputs = steps.iter().filter_map(|step| step.output.as_deref());
+            let is_output = outputs.into_iter().any(|output| is_within(path, output));
+            is_output || (compiles_itself && !path.ends_with(".json") && !is_packaged(path))
+        };
+        seen.into_iter().filter(|path| !is_built(path)).collect()
+    }
+
+    async fn scan(&mut self, workspace: &mut Workspace) -> Result<Frozen, Problem> {
+        workspace.tree = None;
+        for _ in 0..MAX_PREPARE_ATTEMPTS {
+            let base = workspace.checkout.path.clone();
+            let mapping = self.deployment.mapping.clone();
+            let files = self.shared.files.clone();
+            let (scanned, seen) = self
+                .pump(blocking(move || {
+                    let mut seen = BTreeSet::new();
+                    let scanned = Tree::scan(&base, &mapping, &files, &mut seen);
+                    (scanned, seen)
+                }))
+                .await;
+            let seen = self.worth_watching(seen);
+            if workspace.watch.covers(&seen) {
+                let tree = workspace.tree.insert(scanned?);
+                return self.freeze(tree);
             }
+            workspace.watch.extend(&seen)?;
         }
-        Ok(frozen)
+        Err(Problem::new(
+            Code::SourceChanged,
+            "the synced directories kept changing while they were read",
+        ))
+    }
+
+    fn freeze(&self, tree: &Tree) -> Result<Frozen, Problem> {
+        let frozen = tree.freeze()?;
+        let needs_every_root = matches!(self.deployment.mapping, Mapping::Roots(_));
+        let is_empty = frozen.manifest.0.values().all(|node| node.digest.is_none());
+        let owns_scripts = |empty: &Unpopulated| {
+            self.state.owned.0.iter().any(|(path, node)| {
+                node.digest.is_some()
+                    && path.starts_with(&empty.instance)
+                    && !empty.others.iter().any(|other| path.starts_with(other))
+            })
+        };
+        let suspicious = frozen.unpopulated.iter().find(|empty| {
+            let may_wipe = !self.deployment.builds_everything && owns_scripts(empty);
+            needs_every_root || is_empty || may_wipe
+        });
+        match suspicious {
+            Some(empty) => Err(Problem {
+                message: format!("managed directory `{}` contains no scripts", empty.path),
+                ..missing_root(&empty.path)
+            }),
+            None => Ok(frozen),
+        }
     }
 
     async fn prepare(&mut self, workspace: &mut Workspace) -> Result<Frozen, Problem> {
         workspace.checkout.verify()?;
         workspace.watch.take();
-        match self.config.build.clone() {
-            None => self.scan(workspace).await,
-            Some(build) => self.compile(workspace, &build).await,
+        if self.deployment.steps.is_empty() {
+            self.scan(workspace).await
+        } else {
+            self.compile(workspace).await
         }
     }
 
     fn report_build(&mut self, id: &str, state: BuildState, message: Option<String>) {
-        self.builds.entry(id.to_string()).or_default().report = BuildReport { state, message };
+        let report = BuildReport { state, message };
+        self.builds.insert(id.to_string(), report);
         self.publish();
     }
 
-    async fn compile(
-        &mut self,
-        workspace: &mut Workspace,
-        build: &Build,
-    ) -> Result<Frozen, Problem> {
+    async fn compile(&mut self, workspace: &mut Workspace) -> Result<Frozen, Problem> {
         let id = workspace.checkout.id.clone();
         let trust = self.home.trust()?;
         if !trust.approves_build(&self.repository.key(), &self.config, &id) {
@@ -942,42 +1063,58 @@ impl Target {
             )
             .with_action(format!("Review the checkout, then run `rxk trust {id}`.")));
         }
+        let proofs = self.shared.builds.of(&id);
+        let mut proofs = self.pump(proofs.lock_owned()).await;
+        let mut built = None;
+        for step in self.deployment.steps.clone() {
+            built = self.run_step(workspace, &step, &mut proofs).await?;
+        }
+        self.report_build(&id, BuildState::Succeeded, None);
+        match built {
+            Some(frozen) => Ok(frozen),
+            None => self.scan(workspace).await,
+        }
+    }
+
+    async fn run_step(
+        &mut self,
+        workspace: &mut Workspace,
+        step: &BuildStep,
+        proofs: &mut Proofs,
+    ) -> Result<Option<Frozen>, Problem> {
+        let id = workspace.checkout.id.clone();
         for _ in 0..MAX_PREPARE_ATTEMPTS {
-            let before = self.fingerprint(workspace, build).await?;
-            if let Some(record) = self.builds.get(&id)
-                && record.proven.as_ref().is_some_and(|p| p.inputs == before)
-                && let Ok(frozen) = self.scan(workspace).await
-                && self.output_is_proven(&id, &frozen)
+            let before = self.fingerprint(workspace, &step.inputs).await?;
+            if let Some(proof) = proofs.get(&step.name)
+                && proof.inputs == before
+                && let Ok((output, frozen)) = self.output_of(workspace, step).await
+                && output == proof.output
             {
                 return Ok(frozen);
             }
             self.advance(Step::Building);
             self.report_build(&id, BuildState::Building, None);
-            self.builds.entry(id.clone()).or_default().proven = None;
-            let (path, command) = (workspace.checkout.path.clone(), build.clone());
+            proofs.remove(&step.name);
+            let (path, command) = (workspace.checkout.path.clone(), step.clone());
             let result = self
                 .pump(async move { compile::run(&path, &command).await })
                 .await;
-            let after = self.fingerprint(workspace, build).await;
+            let after = self.fingerprint(workspace, &step.inputs).await;
             if after.as_ref() != Ok(&before) {
                 continue;
             }
-            if let Err(problem) = result {
-                self.report_build(&id, BuildState::Failed, Some(problem.message.clone()));
-                return Err(problem);
-            }
-            let frozen = match self.scan(workspace).await {
-                Ok(frozen) => frozen,
-                Err(problem) => {
-                    self.report_build(&id, BuildState::Failed, Some(problem.message.clone()));
-                    return Err(problem);
-                }
+            let built = match result {
+                Ok(()) => self.output_of(workspace, step).await,
+                Err(problem) => Err(problem),
             };
-            self.builds.entry(id.clone()).or_default().proven = Some(ProvenBuild {
+            let (output, frozen) = built.inspect_err(|problem| {
+                self.report_build(&id, BuildState::Failed, Some(problem.message.clone()));
+            })?;
+            let proof = Proof {
                 inputs: before,
-                output: frozen.manifest.digest(),
-            });
-            self.report_build(&id, BuildState::Succeeded, None);
+                output,
+            };
+            proofs.insert(step.name.clone(), proof);
             return Ok(frozen);
         }
         let problem = Problem::new(
@@ -988,19 +1125,31 @@ impl Target {
         Err(problem)
     }
 
+    async fn output_of(
+        &mut self,
+        workspace: &mut Workspace,
+        step: &BuildStep,
+    ) -> Result<(Digest, Option<Frozen>), Problem> {
+        match &step.output {
+            Some(output) => {
+                let output = std::slice::from_ref(output);
+                Ok((self.fingerprint(workspace, output).await?, None))
+            }
+            None => {
+                let frozen = self.scan(workspace).await?;
+                Ok((frozen.manifest.digest(), Some(frozen)))
+            }
+        }
+    }
+
     async fn fingerprint(
         &mut self,
         workspace: &Workspace,
-        build: &Build,
+        paths: &[String],
     ) -> Result<Digest, Problem> {
-        let (path, inputs) = (workspace.checkout.path.clone(), build.inputs.clone());
-        self.pump(blocking(move || compile::fingerprint(&path, &inputs)))
+        let (path, paths) = (workspace.checkout.path.clone(), paths.to_vec());
+        self.pump(blocking(move || compile::fingerprint(&path, &paths)))
             .await
-    }
-
-    fn output_is_proven(&self, id: &str, frozen: &Frozen) -> bool {
-        let proven = self.builds.get(id).and_then(|r| r.proven.as_ref());
-        proven.is_some_and(|proven| proven.output == frozen.manifest.digest())
     }
 
     fn next_ctx(&mut self) -> Result<Ctx, Problem> {
@@ -1008,6 +1157,7 @@ impl Target {
         let binding = self.state.binding.clone().ok_or_else(disconnected)?;
         self.next_op += 1;
         Ok(Ctx {
+            target: self.deployment.name.clone(),
             session: binding.session,
             place: binding.place_id,
             epoch: self.epoch.clone(),
@@ -1052,11 +1202,36 @@ impl Target {
         }
     }
 
-    async fn snapshot(&mut self) -> Result<Snapshot, Problem> {
+    fn scope(&self, desired: &Manifest) -> Scope {
+        let state = &self.state;
+        let pending = state.pending.iter().flat_map(|pending| &pending.changes);
+        let managed = state
+            .owned
+            .0
+            .keys()
+            .chain(state.removed.0.keys())
+            .chain(self.earlier.iter().flat_map(Versions::keys))
+            .chain(pending.map(|change| &change.path))
+            .chain(desired.0.keys());
+        let anchors: BTreeSet<_> = topmost(desired.0.keys())
+            .into_iter()
+            .filter_map(|path| Some(path.split_last()?.1.to_vec()))
+            .collect();
+        Scope {
+            anchors: anchors.into_iter().collect(),
+            paths: topmost(managed),
+        }
+    }
+
+    async fn snapshot(&mut self, desired: &Manifest) -> Result<Snapshot, Problem> {
+        if self.state.reopened && self.earlier.is_none() {
+            let file = self.state_file.clone();
+            self.earlier = Some(self.pump(blocking(move || earlier(&file))).await?);
+        }
         let ctx = self.next_ctx()?;
         let message = Outbound::Snapshot {
             ctx: ctx.clone(),
-            roots: self.state.roots.clone(),
+            scope: self.scope(desired),
         };
         match self.ask(&ctx, message, self.timing.snapshot).await? {
             Answer::Nodes(snapshot) => Ok(snapshot),
@@ -1069,7 +1244,7 @@ impl Target {
         let Some(pending) = self.state.pending.clone() else {
             return Ok(());
         };
-        let snapshot = self.snapshot().await?;
+        let snapshot = self.snapshot(&Manifest::default()).await?;
         let (summary, paths) = match classify(&pending.changes, &snapshot) {
             Interrupted::Applied => return self.finalise(&pending),
             Interrupted::Original => {
@@ -1100,7 +1275,7 @@ impl Target {
                 self.verified = Some(Manifest::default());
                 return Ok(());
             }
-            let snapshot = self.snapshot().await?;
+            let snapshot = self.snapshot(&Manifest::default()).await?;
             let plan = self.plan(&snapshot, &Manifest::default());
             return self.converge(plan, &Frozen::empty(), None).await;
         };
@@ -1122,9 +1297,9 @@ impl Target {
             self.advance(Step::Preparing);
             let frozen = self.prepare(workspace).await?;
             self.advance(Step::Checking);
-            let snapshot = self.snapshot().await?;
+            let snapshot = self.snapshot(&frozen.manifest).await?;
             let plan = self.plan(&snapshot, &frozen.manifest);
-            if plan.count(Kind::Remove) == 0 || self.config.build.is_some() {
+            if plan.only_adds() || self.deployment.builds_everything {
                 return Ok((plan, frozen));
             }
             self.pump(sleep(self.timing.removal_settle)).await;
@@ -1153,12 +1328,12 @@ impl Target {
     }
 
     fn plan(&self, snapshot: &Snapshot, desired: &Manifest) -> Plan {
-        let pending = self.state.pending.as_ref();
-        let changes = pending.map_or(&[][..], |pending| &pending.changes);
+        let pending = self.state.pending.iter().flat_map(|p| p.changes.clone());
+        let earlier = self.earlier.iter().flat_map(|e| still_held(e, snapshot));
         plan(
             &self.state.owned,
             &self.state.removed,
-            changes,
+            &pending.chain(earlier).collect::<Vec<_>>(),
             snapshot,
             desired,
         )
@@ -1195,13 +1370,21 @@ impl Target {
             let Some(tree) = workspace.tree.as_mut() else {
                 return Ok(None);
             };
-            if self.config.build.is_some() || dirty.rescan {
+            if !self.deployment.steps.is_empty() || dirty.rescan {
                 return Ok(None);
             }
-            if let Err(problem) = tree.refresh(&dirty.paths) {
-                workspace.tree = None;
-                workspace.checkout.verify()?;
-                return Err(problem);
+            let mut seen = BTreeSet::new();
+            match tree.refresh(&dirty.paths, &mut seen) {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(problem) => {
+                    workspace.tree = None;
+                    workspace.checkout.verify()?;
+                    return Err(problem);
+                }
+            }
+            if !workspace.watch.covers(&self.worth_watching(seen)) {
+                return Ok(None);
             }
             let frozen = self.freeze(tree)?;
             let plan = plan(
@@ -1211,7 +1394,7 @@ impl Target {
                 &Snapshot::assume(verified),
                 &frozen.manifest,
             );
-            if plan.count(Kind::Remove) == 0 {
+            if plan.only_adds() {
                 return Ok(Some((plan, frozen)));
             }
             self.pump(sleep(self.timing.removal_settle)).await;
@@ -1225,12 +1408,13 @@ impl Target {
     async fn execute(&mut self, plan: Plan, frozen: &Frozen, goal: Goal) -> Result<(), Problem> {
         if !goal.switch && plan.changes.is_empty() {
             self.writes = 0;
-            if self.state.owned != plan.owned_now || self.state.pending.is_some() {
-                self.state.owned = plan.owned_now;
+            let settled = self.state.pending.is_none() && !self.state.reopened;
+            if self.state.owned != plan.owned_now || !settled {
+                self.adopt(plan.owned_now)?;
                 self.state.pending = None;
                 self.save()?;
             }
-            self.verified = Some(frozen.manifest.clone());
+            self.accept(frozen);
             return Ok(());
         }
         self.advance(Step::Applying);
@@ -1267,7 +1451,7 @@ impl Target {
             revision: self.state.revision + 1,
             changes: plan.changes,
         };
-        self.state.owned = plan.owned_now;
+        self.adopt(plan.owned_now)?;
         self.state.pending = Some(transition.clone());
         self.save()?;
         let apply = Outbound::Apply {
@@ -1275,7 +1459,7 @@ impl Target {
             ops,
             total: transition.changes.len(),
             label: goal.label,
-            roots: self.state.roots.clone(),
+            scope: self.scope(&frozen.manifest),
             full: goal.switch,
         };
         let observed = match self.ask(&ctx, apply, self.timing.apply).await? {
@@ -1301,8 +1485,21 @@ impl Target {
         )?;
         self.finalise(&transition)?;
         self.writes = transition.changes.len();
-        self.verified = Some(frozen.manifest.clone());
+        self.accept(frozen);
         Ok(())
+    }
+
+    fn adopt(&mut self, owned: Manifest) -> Result<(), Problem> {
+        retire(&self.state_file, &self.state.owned, &owned)?;
+        self.state.owned = owned;
+        self.state.reopened = false;
+        self.earlier = None;
+        Ok(())
+    }
+
+    fn accept(&mut self, frozen: &Frozen) {
+        self.verified = Some(frozen.manifest.clone());
+        self.notices.clone_from(&frozen.notes);
     }
 
     fn finalise(&mut self, transition: &Transition) -> Result<(), Problem> {
@@ -1320,9 +1517,134 @@ impl Target {
             next.previous = next.active.take();
             next.active = transition.to.clone();
         }
+        retire(&self.state_file, &self.state.owned, &next.owned)?;
         next.save(&self.state_file)?;
         self.state = next;
         Ok(())
+    }
+
+    async fn locate(&mut self, directory: PathBuf) -> Result<CheckoutInfo, Problem> {
+        let repository = self.repository.clone();
+        let found = async move {
+            let checkout = repository.checkout_containing(&directory).await?;
+            let dirty = checkout.is_dirty().await;
+            Ok((checkout, dirty))
+        };
+        let (checkout, dirty) = self.pump(found).await?;
+        Ok(self.describe_checkout(&checkout, dirty))
+    }
+
+    async fn read_tree(&mut self, checkout: &Checkout) -> Result<Tree, Problem> {
+        if let Some(workspace) = &self.workspace
+            && workspace.checkout.id == checkout.id
+            && self.verified.is_some()
+            && let Some(tree) = &workspace.tree
+        {
+            return Ok(tree.clone());
+        }
+        let base = checkout.path.clone();
+        let mapping = self.deployment.mapping.clone();
+        let files = self.shared.files.clone();
+        let mut seen = BTreeSet::new();
+        let scan = move || Tree::scan(&base, &mapping, &files, &mut seen);
+        self.pump(blocking(scan)).await
+    }
+
+    async fn explain(&mut self, id: &str, path: &str) -> Result<Explanation, Problem> {
+        let checkout = self.find_checkout(id).await?;
+        let tree = self.read_tree(&checkout).await;
+        let found = trace::find(&checkout.path, &self.deployment, tree.as_ref(), path);
+        let outputs = tree.and_then(|tree| tree.freeze());
+        let outputs = outputs.map_or_else(|_| Manifest::default(), |frozen| frozen.manifest);
+        let status = self.status();
+        Ok(Explanation {
+            package: trace::package(&checkout.path, &self.deployment, path),
+            target: status.target,
+            place_id: status.place_id.or_else(|| self.deployment.place_id.clone()),
+            active: self.state.active.as_deref() == Some(id),
+            worktree_id: checkout.id,
+            session: status.session,
+            state: status.state,
+            trace: trace::describe(path, &found, &outputs),
+        })
+    }
+
+    fn require_active(&self, id: &str) -> Result<(), Problem> {
+        if self.state.active.as_deref() == Some(id) {
+            return Ok(());
+        }
+        let shown = match &self.state.active {
+            Some(active) => format!("Studio shows {}", self.reference(active).label),
+            None => "no worktree is active yet".into(),
+        };
+        Err(Problem::new(
+            Code::InactiveWorktree,
+            format!("{shown}, so nothing from worktree {id} was synced"),
+        )
+        .with_action("Ask the developer to switch in the rxk panel."))
+    }
+
+    async fn ensure(&mut self, id: &str, paths: &[String]) -> Result<Ensured, Problem> {
+        self.require_active(id)?;
+        if self.bound.is_none() && self.connections.values().any(|c| c.studio.is_some()) {
+            return Err(Problem::new(Code::Unbound, "no Studio window is selected")
+                .with_action("Ask the developer to press \"Use this window\" in the rxk panel."));
+        }
+        self.ready()?;
+        let result = self.reconcile(false).await;
+        self.settle(result.clone());
+        result?;
+        self.require_active(id)?;
+
+        let checkout = self.find_checkout(id).await?;
+        let verified = self.verified.clone().unwrap_or_default();
+        let tree = self.read_tree(&checkout).await;
+        let mut results = Vec::new();
+        for path in paths {
+            let found = trace::find(&checkout.path, &self.deployment, tree.as_ref(), path);
+            match &found {
+                Found::Unsynced(reason) => {
+                    return Err(Problem::new(Code::NotSynced, format!("{path}: {reason}"))
+                        .with_paths([path.clone()])
+                        .with_action(
+                            "The other files were synced. Use sync_explain on this one.",
+                        ));
+                }
+                Found::Output {
+                    instances,
+                    is_root: false,
+                    exists: true,
+                } if !instances.iter().all(|path| verified.0.contains_key(path)) => {
+                    return Err(Problem::new(
+                        Code::SourceChanged,
+                        format!("{path} changed while it was being verified"),
+                    )
+                    .with_paths([path.clone()]));
+                }
+                _ => {}
+            }
+            results.push(trace::describe(path, &found, &verified));
+        }
+        let status = self.status();
+        let build = self.build_report(id).state;
+        Ok(Ensured {
+            target: status.target,
+            place_id: status.place_id,
+            workspace: checkout.path.display().to_string(),
+            worktree_id: checkout.id,
+            generation: status.generation,
+            session: status.session,
+            epoch: status.epoch,
+            revision: status.revision,
+            build,
+            state: match build {
+                BuildState::Succeeded if self.deployment.builds_everything => Assurance::Verified,
+                _ => Assurance::OutputVerified,
+            },
+            paths: results.iter().flat_map(|r| r.instances.clone()).collect(),
+            writes: self.writes,
+            results,
+        })
     }
 
     fn take_over(&mut self, matching: Manifest) -> Result<(), Problem> {
@@ -1345,7 +1667,7 @@ impl Target {
         let checkout = self.find_checkout(&id).await?;
         let mut workspace = self.open(checkout)?;
         let frozen = self.prepare(&mut workspace).await?;
-        let snapshot = self.snapshot().await?;
+        let snapshot = self.snapshot(&frozen.manifest).await?;
         let plan = self.plan(&snapshot, &frozen.manifest);
         Ok(self.describe(&id, &plan, &frozen))
     }
@@ -1368,6 +1690,7 @@ impl Target {
             revision: self.state.revision,
             create: plan.count(Kind::Create),
             update: plan.count(Kind::Update),
+            replace: plan.count(Kind::Replace),
             remove: plan.count(Kind::Remove),
             unchanged: plan.unchanged,
             changes: plan
@@ -1391,6 +1714,7 @@ impl Target {
                 .map(|c| format!("{}: {}", display_path(&c.path), c.reason))
                 .collect(),
             build: self.build_report(id),
+            notices: frozen.notes.clone(),
         }
     }
 
@@ -1420,7 +1744,7 @@ impl Target {
             self.ready()?;
             self.state.generation += 1;
             self.save()?;
-            let snapshot = self.snapshot().await?;
+            let snapshot = self.snapshot(&frozen.manifest).await?;
             let mut plan = self.plan(&snapshot, &frozen.manifest);
             let preview = self.describe(&id, &plan, &frozen);
             if !plan.conflicts.is_empty() {
@@ -1506,6 +1830,10 @@ fn operation(change: &Change, frozen: &Frozen) -> Result<Op, Problem> {
         path: change.path.clone(),
         kind: change.kind().into(),
         class: node.map_or("", |node| node.class.name()).to_string(),
+        was: match (change.kind(), &change.before) {
+            (Kind::Replace, Some(before)) => Some(before.class.name().into()),
+            _ => None,
+        },
         before: change.before.as_ref().and_then(|node| node.digest.clone()),
         after,
         source,

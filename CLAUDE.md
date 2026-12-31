@@ -8,20 +8,21 @@ A local Rust service and a native Luau plugin that keep one open Roblox Studio p
 |---|---|
 | Everything that must pass | `./check.sh` |
 | Rust tests, one area | `cargo test --test it recovery::` |
-| Real roblox-ts build (npm download) | `cargo test --test it -- --ignored roblox_ts` |
+| Real roblox-ts builds (npm download) | `cargo test --test it -- --ignored roblox_ts monorepo::` |
+| Same mapping as Rojo | `cargo test --test it -- --ignored rojo::` |
 | Latency figures, fake Studio | `cargo test --release --test it -- --ignored measure --nocapture` |
 | Build the plugin | `cargo run -- plugin build` |
-| Disposable worktree fixture | `cargo run --example fixture -- <new directory>` |
+| Disposable worktree fixture | `cargo run --example fixture -- <new directory> [--places]` |
 
-`rokit install` provides Lune, StyLua and selene.
+`rokit install` provides Lune, StyLua, selene and Rojo. Rojo is only a reference in tests.
 
 ## Architectural principles
 
-1. **One writer.** One `Target` task owns all state. The watcher, CLI, plugin and any later MCP client send it messages and never mutate anything themselves.
+1. **One writer.** One `Target` task per place owns all of its state. The watcher, CLI, plugin and MCP clients send it messages and never mutate anything themselves.
 2. **Decide, then act.** `plan.rs`, `manifest.rs` and `protocol.rs` do no I/O. Every decision about what to write or refuse can be tested without a network or Studio.
-3. **Only touch what rxk created.** Ownership is a persisted manifest. rxk never overwrites or removes an instance unless it owns it and it is unchanged. An instance that already existed becomes owned only when the developer takes it over from a current preview and it matches the checkout exactly.
+3. **Only touch what rxk created.** Ownership is a persisted manifest. rxk never overwrites or removes an instance unless it owns it and it is unchanged. In a newly selected window, content rxk wrote earlier counts as unchanged until the first sync. An instance that already existed becomes owned only when the developer takes it over from a current preview and it matches the checkout exactly.
 4. **Write ahead, read back.** The pending transition is on disk before Studio is asked to change. Success means matching content was read back, never that a message was sent or a timer ran out.
-5. **Fence every message.** Session, place, daemon epoch, generation and operation must all match, on both sides.
+5. **Fence every message.** Target, session, place, daemon epoch, generation and operation must all match, on both sides.
 6. **Missing is not empty.** An absent or script-free output root is an error. Removals wait for the filesystem to go quiet.
 7. **Blocked beats wrong.** When state is uncertain, stop, name the path and offer Retry. Never fall back to another checkout.
 8. **Checkouts are identified by Git registration**, not by path, branch or commit.
@@ -47,13 +48,7 @@ A local Rust service and a native Luau plugin that keep one open Roblox Studio p
 |---|---|
 | **M0a** One ModuleScript updates and recovers after a disconnect | Done; checked live in Studio on 31 December 2026 |
 | **M0b** Switch worktrees from Studio | Done; demo checked live in Studio on 31 December 2026; open items in `docs/studio-checklist.md` |
-| **M1** MCP server for agents | Not started |
-| **M2** Several places, all script classes, monorepo mapping | Not started |
+| **M1** MCP server for agents | Done; exit test checked live in Studio with real roblox-ts on 31 December 2026 |
+| **M2** Several places, all script classes, monorepo mapping | Done; exit test checked live in Studio with two unpublished places on 31 December 2026; open items in `docs/studio-checklist.md` |
 
-M0 stops here for review. Do not start M1 without the developer's go-ahead.
-
-Where later milestones attach:
-
-- **MCP** becomes another client of the existing daemon, using the same `Request` enum as the CLI.
-- **More places** become more `Target` tasks keyed by target name; state files are already per repository and target.
-- **More script classes** extend `Class` in `manifest.rs`, the filename mapping in `scan.rs` and nothing in the protocol.
+Next, in no fixed order: data and model files, properties, and the build, upload and sourcemap commands. Start with the open items in `docs/studio-checklist.md`.

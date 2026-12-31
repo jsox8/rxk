@@ -5,8 +5,8 @@ use futures_util::{SinkExt, StreamExt};
 use rxk::manifest::digest;
 use rxk::plan::{Conflict, Observed};
 use rxk::protocol::{
-    Ctx, Inbound, Op, OpKind, Outbound, PROTOCOL, Pairing, Problem, Request, Role, SessionInfo,
-    Status, Window, proof,
+    Ctx, Inbound, Op, OpKind, Outbound, PROTOCOL, Pairing, Problem, Request, Role, Scope,
+    SessionInfo, Status, TargetInfo, Window, proof,
 };
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -34,6 +34,7 @@ pub struct Faults {
 
 #[derive(Default)]
 struct World {
+    root: Vec<String>,
     next_id: u64,
     instances: Vec<Instance>,
     faults: Faults,
@@ -42,6 +43,7 @@ struct World {
     snapshots: usize,
     status: Option<Status>,
     window: Option<Window>,
+    choices: Option<Vec<TargetInfo>>,
 }
 
 type Pending = (String, oneshot::Sender<Result<Value, Problem>>);
@@ -55,29 +57,38 @@ pub struct FakeStudio {
 
 enum Outgoing {
     Message(Inbound),
-    Request(Request, oneshot::Sender<Result<Value, Problem>>),
+    Request(
+        Option<String>,
+        Request,
+        oneshot::Sender<Result<Value, Problem>>,
+    ),
 }
 
 pub const ROOT: [&str; 2] = ["ReplicatedStorage", "RxkDemo"];
 
-fn under_root(name: &str) -> Vec<String> {
-    ROOT.iter()
-        .map(ToString::to_string)
-        .chain(name.split('/').map(String::from))
-        .collect()
-}
-
 impl FakeStudio {
     pub fn new(session: &str) -> Self {
+        FakeStudio::showing(session, "0", &ROOT)
+    }
+
+    pub fn place(session: &str, place_id: &str) -> Self {
+        FakeStudio::showing(session, place_id, &[])
+    }
+
+    fn showing(session: &str, place_id: &str, root: &[&str]) -> Self {
+        let world = World {
+            root: root.iter().map(ToString::to_string).collect(),
+            ..World::default()
+        };
         FakeStudio {
             session: SessionInfo {
                 id: session.into(),
-                place_id: "0".into(),
+                place_id: place_id.into(),
                 name: "Test Place".into(),
                 edit: true,
             },
             pairing: None,
-            world: Arc::default(),
+            world: Arc::new(Mutex::new(world)),
             link: None,
         }
     }
@@ -135,11 +146,11 @@ impl FakeStudio {
                         Some(Outgoing::Message(message)) => {
                             if socket.send(encode(&message)).await.is_err() { return }
                         }
-                        Some(Outgoing::Request(request, reply)) => {
+                        Some(Outgoing::Request(target, request, reply)) => {
                             next_request += 1;
                             let id = next_request.to_string();
                             waiting.push((id.clone(), reply));
-                            let message = Inbound::Request { id, request };
+                            let message = Inbound::Request { id, target, request };
                             if socket.send(encode(&message)).await.is_err() { return }
                         }
                         None => return,
@@ -172,6 +183,12 @@ impl FakeStudio {
         Ok(())
     }
 
+    pub fn reopen(&mut self, session: &str, saved: Vec<Instance>) {
+        self.disconnect();
+        self.session.id = session.into();
+        self.world(|world| world.instances = saved);
+    }
+
     pub fn disconnect(&mut self) {
         if let Some((_, task)) = self.link.take() {
             task.abort();
@@ -190,10 +207,44 @@ impl FakeStudio {
     }
 
     pub fn begin(&self, request: Request) -> oneshot::Receiver<Result<Value, Problem>> {
+        self.begin_for(None, request)
+    }
+
+    fn begin_for(
+        &self,
+        target: Option<&str>,
+        request: Request,
+    ) -> oneshot::Receiver<Result<Value, Problem>> {
         let (reply, answer) = oneshot::channel();
         let (tx, _) = self.link.as_ref().expect("connected");
-        let _ = tx.send(Outgoing::Request(request, reply));
+        let _ = tx.send(Outgoing::Request(target.map(String::from), request, reply));
         answer
+    }
+
+    pub async fn claim(&self, target: Option<&str>) -> Result<Value, Problem> {
+        self.request_for(target, Request::Claim).await
+    }
+
+    pub async fn request_for(
+        &self,
+        target: Option<&str>,
+        request: Request,
+    ) -> Result<Value, Problem> {
+        let answer = self.begin_for(target, request);
+        tokio::time::timeout(Duration::from_secs(20), answer)
+            .await
+            .expect("rxk answers")
+            .expect("connection stays open")
+    }
+
+    pub async fn choices(&self) -> Vec<TargetInfo> {
+        for _ in 0..500 {
+            if let Some(choices) = self.world(|world| world.choices.clone()) {
+                return choices;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("rxk never offered a choice");
     }
 
     pub async fn request(&self, request: Request) -> Result<Value, Problem> {
@@ -221,25 +272,29 @@ impl FakeStudio {
     }
 
     pub fn put(&self, name: &str, class: &str, source: Option<&str>) -> u64 {
-        self.world(|world| world.put(under_root(name), class, source.map(String::from)))
+        self.world(|world| world.put(world.at(name), class, source.map(String::from)))
     }
 
     pub fn edit(&self, name: &str, source: &str) {
-        let path = under_root(name);
         self.world(|world| {
+            let path = world.at(name);
             let instance = world.instances.iter_mut().find(|i| i.path == path);
             instance.expect("instance exists").source = Some(source.into());
         });
     }
 
     pub fn remove(&self, name: &str) {
-        let path = under_root(name);
-        self.world(|world| world.instances.retain(|i| i.path != path));
+        self.world(|world| {
+            let path = world.at(name);
+            world.instances.retain(|i| i.path != path);
+        });
     }
 
     pub fn find(&self, name: &str) -> Option<Instance> {
-        let path = under_root(name);
-        self.world(|world| world.instances.iter().find(|i| i.path == path).cloned())
+        self.world(|world| {
+            let path = world.at(name);
+            world.instances.iter().find(|i| i.path == path).cloned()
+        })
     }
 
     pub fn source(&self, name: &str) -> Option<String> {
@@ -251,10 +306,11 @@ impl FakeStudio {
     }
 
     pub fn names(&self) -> Vec<String> {
+        let skipped = self.world(|world| world.root.len());
         let mut names: Vec<String> = self
             .instances()
             .iter()
-            .map(|i| i.path[2..].join("/"))
+            .map(|i| i.path[skipped..].join("/"))
             .collect();
         names.sort();
         names
@@ -292,6 +348,17 @@ fn decode(message: Message) -> Outbound {
 }
 
 impl World {
+    fn at(&self, name: &str) -> Vec<String> {
+        let below = name.split('/').map(String::from);
+        self.root.iter().cloned().chain(below).collect()
+    }
+
+    fn observe_within(&self, scope: &Scope) -> Vec<Observed> {
+        let mut nodes = self.observe();
+        nodes.retain(|node| scope.paths.iter().any(|top| node.path.starts_with(top)));
+        nodes
+    }
+
     fn put(&mut self, path: Vec<String>, class: &str, source: Option<String>) -> u64 {
         self.next_id += 1;
         self.instances.push(Instance {
@@ -332,7 +399,9 @@ impl World {
                     (OpKind::Create, _) => Some(conflict(op, "already exists")),
                     (_, [only]) => {
                         let current = only.source.as_ref().map(|s| digest(s.as_bytes()));
-                        (current != op.before).then(|| conflict(op, "edited in Studio"))
+                        let class = op.was.as_ref().unwrap_or(&op.class);
+                        (current != op.before || only.class != *class)
+                            .then(|| conflict(op, "edited in Studio"))
                     }
                     _ => Some(conflict(op, "missing or duplicated")),
                 }
@@ -352,6 +421,10 @@ impl World {
                     .source
                     .clone_from(&op.source);
             }
+            OpKind::Replace => {
+                self.instances.retain(|i| i.path != op.path);
+                self.put(op.path.clone(), &op.class, op.source.clone());
+            }
             OpKind::Remove => self.instances.retain(|i| i.path != op.path),
         }
     }
@@ -359,12 +432,16 @@ impl World {
 
 async fn react(world: &Mutex<World>, message: Outbound) -> Option<Vec<Inbound>> {
     match message {
-        Outbound::Snapshot { ctx, .. } => {
+        Outbound::Choose { targets } => {
+            world.lock().unwrap().choices = Some(targets);
+            Some(vec![])
+        }
+        Outbound::Snapshot { ctx, scope } => {
             let mut world = world.lock().unwrap();
             world.snapshots += 1;
             Some(vec![Inbound::Nodes {
                 ctx,
-                nodes: world.observe(),
+                nodes: world.observe_within(&scope),
                 conflicts: vec![],
                 last: true,
             }])
@@ -374,7 +451,11 @@ async fn react(world: &Mutex<World>, message: Outbound) -> Option<Vec<Inbound>> 
             Some(vec![Inbound::Staged { ctx }])
         }
         Outbound::Apply {
-            ctx, ops, total, ..
+            ctx,
+            ops,
+            total,
+            scope,
+            ..
         } => {
             let mut all = std::mem::take(&mut world.lock().unwrap().staged);
             all.extend(ops);
@@ -383,7 +464,7 @@ async fn react(world: &Mutex<World>, message: Outbound) -> Option<Vec<Inbound>> 
             if let Some(hold) = hold {
                 let _ = hold.await;
             }
-            apply(&mut world.lock().unwrap(), ctx, &all)
+            apply(&mut world.lock().unwrap(), ctx, &all, &scope)
         }
         Outbound::State { status, window, .. } => {
             let mut world = world.lock().unwrap();
@@ -397,7 +478,7 @@ async fn react(world: &Mutex<World>, message: Outbound) -> Option<Vec<Inbound>> 
     }
 }
 
-fn apply(world: &mut World, ctx: Ctx, ops: &[Op]) -> Option<Vec<Inbound>> {
+fn apply(world: &mut World, ctx: Ctx, ops: &[Op], scope: &Scope) -> Option<Vec<Inbound>> {
     if world.faults.ignore_apply {
         return Some(vec![]);
     }
@@ -418,7 +499,7 @@ fn apply(world: &mut World, ctx: Ctx, ops: &[Op]) -> Option<Vec<Inbound>> {
         world.perform(op);
     }
     if let Some((name, source)) = world.faults.edit_during_apply.take() {
-        let path = under_root(&name);
+        let path = world.at(&name);
         let instance = world.instances.iter_mut().find(|i| i.path == path);
         instance.expect("instance exists").source = Some(source);
     }
@@ -455,6 +536,6 @@ fn apply(world: &mut World, ctx: Ctx, ops: &[Op]) -> Option<Vec<Inbound>> {
             replies.push(reply(stale, vec![]));
         }
     }
-    replies.push(reply(ctx, world.observe()));
+    replies.push(reply(ctx, world.observe_within(scope)));
     Some(replies)
 }

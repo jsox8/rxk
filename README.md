@@ -2,21 +2,22 @@
 
 A [Rojo](https://rojo.space) alternative for syncing code into Roblox Studio, in early development. What it adds is Git worktrees: switch between them inside one open Studio window, with a preview first and a check afterwards.
 
-> **Status: early, and not a Rojo replacement yet.** Worktree switching works in real Roblox Studio on macOS, and all automated tests pass. Only ModuleScripts and Folders sync so far. Open items are in [the live checklist](docs/studio-checklist.md). Try it on a local place before you point it at real work.
+> **Status: early, and not a Rojo replacement yet.** Worktree switching, project files, all script classes, two places at once and the agent tools have been checked in real Roblox Studio on macOS. Open items are in [the live checklist](docs/studio-checklist.md). Try it on a local place before you point it at real work.
 
 ## Compared with Rojo
 
 | | rxk today | Rojo 7 |
 |---|---|---|
-| Sync ModuleScripts and folders | Yes | Yes |
-| Server scripts, client scripts and `init` files | Not yet | Yes |
-| Read `.project.json` | Not yet, uses `rxk.json` | Yes |
+| Sync all script classes, `init` files and folders | Yes | Yes |
+| Read `.project.json` | The parts that place code | Yes |
+| Set properties and attributes from project or meta files | Not yet | Yes |
 | JSON, TOML, CSV, text and model files | Not yet | Yes |
-| Several places at once | Not yet | Yes, one server each |
+| Several places at once | Yes, from one service | Yes, one server each |
 | Build, upload, sourcemap and syncback commands | No | Yes |
 | Switch Git worktrees from the Studio panel | Yes | No |
+| Tell an AI agent whether its edit really reached Studio | Yes, over MCP | No |
 
-When rxk meets a script, data or model file it does not support yet, it stops and names the file instead of skipping it. Other files, such as Markdown, are ignored.
+When rxk meets a data or model file it does not support yet, it stops and names the file instead of skipping it. Other files, such as Markdown, are ignored.
 
 ## Install
 
@@ -35,15 +36,27 @@ Commit a `rxk.json` at the root of the checkout:
 
 ```json
 {
+  "target": "game",
+  "project": "default.project.json"
+}
+```
+
+- `project` is your existing Rojo project file. File names mean what they mean in Rojo.
+- `placeId` (optional) limits syncing to that place.
+- `build` (optional) makes rxk run your compiler. See [`examples/rxk.json`](examples/rxk.json) for roblox-ts, and do not run a second watcher on the same output.
+
+Scripts that Rojo or anyone else already put in the place are never overwritten; see [Scripts that are already in your place](#scripts-that-are-already-in-your-place).
+
+Without a project file, map directories yourself. Each `instance` is a Folder that must already exist in Studio:
+
+```json
+{
   "target": "demo",
   "roots": [{ "path": "demo", "instance": ["ReplicatedStorage", "RxkDemo"] }]
 }
 ```
 
-- `path` is a directory of `.luau` or `.lua` ModuleScripts. Subdirectories become Folders.
-- `instance` is a **Folder that must already exist in Studio**. It can be empty. Scripts that Rojo or anyone else put there are never overwritten; see [Scripts that are already in your place](#scripts-that-are-already-in-your-place).
-- `placeId` (optional) limits syncing to that place.
-- `build` (optional) makes rxk run your compiler. See [`examples/rxk.json`](examples/rxk.json) for roblox-ts, and do not run a second watcher on the same output.
+rxk reads `$path`, `$className`, nested projects, `globIgnorePaths` and `emitLegacyScripts`. It lists properties and other instances as "Not synced" and leaves them to you. Files below a class other than a service or Folder block with their path.
 
 Then:
 
@@ -54,6 +67,34 @@ rxk dev                           # leave running
 ```
 
 `rxk dev` prints a pairing code. Enter it once in the rxk panel in Studio.
+
+### Several places and shared packages
+
+One `rxk dev` can serve every place in a monorepo. List them in `rxk.json`, as in [`examples/workspace.json`](examples/workspace.json):
+
+```json
+{
+  "packages": {
+    "combat": {
+      "root": "packages/combat",
+      "output": "out",
+      "build": { "command": ["../../node_modules/.bin/rbxtsc", "--type", "package"], "inputs": ["src"] }
+    }
+  },
+  "targets": {
+    "lobby": { "project": "apps/lobby/default.project.json", "placeId": "100001", "dependsOn": ["combat"] },
+    "match": { "project": "apps/match/default.project.json", "placeId": "100002", "dependsOn": ["combat"] }
+  }
+}
+```
+
+- A window connects to the target with its place ID. If none matches, the panel asks which target it is.
+- Each target has its own worktree. Match can preview another worktree while Lobby stays on main.
+- A shared package is built and read once, then goes to every place that uses it.
+- Commands that change something need `--target <name>`.
+- `rxk explain <file>` shows the package, instances, places and Studio windows a file belongs to, or why it is left out.
+
+Paths in a package or its `build` are relative to that package; a target's `build` runs in its project file's directory. pnpm workspaces and npm `file:` links work. roblox-ts 3.0.0 itself refuses packages that npm workspaces hoist above the project.
 
 ## Use it
 
@@ -83,6 +124,26 @@ Only exact matches are taken over: same path, same class and same text. If anyth
 
 Exit codes: 0 success, 1 refused or failed, 2 wrong usage. `--json` works everywhere.
 
+### AI agents
+
+`rxk mcp` lets a coding agent check that its edit reached Studio instead of assuming it. Keep `rxk dev` running and add the server to your agent:
+
+```sh
+claude mcp add rxk -- rxk mcp
+codex mcp add rxk -- rxk mcp
+```
+
+| Tool | What it does |
+|---|---|
+| `worktree_bind` | The agent says which directory it works in. Required first, and again after it moves. |
+| `sync_ensure` | Builds if configured, syncs the named files and reads them back from Studio |
+| `sync_status`, `sync_explain` | What Studio holds now; where a file ends up, or why it does not |
+| `worktree_list`, `worktree_preview` | The worktrees, and what a switch would change |
+
+With several places, `sync_ensure` and `worktree_preview` take a `target`; the others answer for all of them.
+
+There is no tool for switching, pausing or approving builds. An agent working in another worktree gets `inactive_worktree` until you switch in the panel. `verified` means a build that rxk ran and Studio's contents both match; `output_verified` means only the contents were checked, because rxk did not run the compiler.
+
 ### When rxk blocks
 
 rxk stops instead of guessing, and names the path.
@@ -94,6 +155,8 @@ rxk stops instead of guessing, and names the path.
 | A switch was interrupted | Press Retry to restore the last verified checkout. |
 | Came back after rxk removed it | You pressed Undo after a switch. Press Redo, or delete the script. |
 | Managed directory is missing or has no scripts | Finish the build or restore the directory. Studio keeps its last good state. |
+| Imports something that this project does not map | Map the package where the compiler expects it, or rebuild it. |
+| rxk speaks another protocol | Build and install the plugin again after updating rxk. |
 
 ## Smoke test
 
