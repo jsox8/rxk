@@ -50,5 +50,9 @@ A local Rust service and a native Luau plugin that keep one open Roblox Studio p
 | **M0b** Switch worktrees from Studio | Done; demo checked live in Studio on 31 December 2026; open items in `docs/studio-checklist.md` |
 | **M1** MCP server for agents | Done; exit test checked live in Studio with real roblox-ts on 31 December 2026 |
 | **M2** Several places, all script classes, monorepo mapping | Done; exit test checked live in Studio with two unpublished places on 31 December 2026; open items in `docs/studio-checklist.md` |
+| **M3** CI and stability | CI runs `check.sh` and the real roblox-ts builds on every push; open items in `docs/studio-checklist.md` |
+| **M4** Data files, models and properties | Next |
+| **M5** Faster TypeScript builds | Measure on a real project first. Build only what the figures justify. |
+| **M6** Studio pooling and automated testing | Last; nothing else depends on it |
 
-Next, in no fixed order: data and model files, properties, and the build, upload and sourcemap commands. Start with the open items in `docs/studio-checklist.md`.
+The build, upload, sourcemap and syncback commands are not planned yet.
