@@ -18,6 +18,7 @@ Studio panel ───────▶ same WebSocket ─────────
 | `deps` | Notes packages that are missing, unreachable or older than the lock file |
 | `watch` | Coalesced change notices; one set of watchers per checkout |
 | `git` | Read-only worktree discovery and identity |
+| `data` | JSON and TOML files as the Luau source of a ModuleScript |
 | `config`, `home` | `rxk.json`; trust, pairings and state outside the repository |
 | `compile`, `builds` | Runs one approved build with a timeout; one build at a time per checkout, reused while inputs and output are unchanged |
 | `trace` | Where a source or output file ends up, or why it does not |
@@ -95,7 +96,10 @@ The core of the brief holds up: one writer, fencing, write-ahead state, readback
 | A project child and a file with the same name | Two instances | Blocks and names both |
 | Hidden files and directories | Mapped | Ignored |
 | A directory without scripts | An empty Folder | Left out |
-| JSON and text inside `node_modules` | Mapped | Ignored |
+| `package.json` and `tsconfig.json` inside `node_modules` | Mapped | Ignored, so a package that holds only types stays out of the game |
+| Text, CSV and YAML inside `node_modules` | Mapped | Ignored |
+| Unquoted keys and other loose JSON | Accepted | Blocks. Comments and trailing commas are fine |
+| Numbers with 17 digits | The last digit can be off | Exact |
 | A linked file outside the checkout | Followed | Blocks |
 
 ### Not done
@@ -115,13 +119,14 @@ The core of the brief holds up: one writer, fencing, write-ahead state, readback
 
 ### Dependencies
 
-93 crates in total from 9 direct ones. 28 of them come with `rmcp`.
+94 crates in total from 10 direct ones. 28 of them come with `rmcp`.
 
 | Crate | Reason |
 |---|---|
 | tokio, tokio-tungstenite, futures-util | Sockets, timers and child processes on one thread; a maintained WebSocket |
 | notify | Native file events. Version 8, because 9 needs a newer compiler than the pinned 1.90. |
 | serde, serde_json | Messages, config and state |
+| toml | TOML files. A hand-written parser would be larger than the rest of `data`. |
 | blake3 | Same hash as Studio's `EncodingService`; portable build with no C or assembly |
 | getrandom | Tokens and pairing codes |
 | rmcp | The official MCP SDK, which the brief asks for. Only its server, macros and stdio features. **Cost:** the binary grew from 2.4 MB to 4.6 MB. |
@@ -149,12 +154,12 @@ Apple M3 Pro, release build, 3,000 scripts, one run with nothing else running. *
 | Six updates among 3,000 scripts inside Studio | 1.5 to 6 ms |
 | Idle, no Studio connected, 20 s | under 10 ms CPU, 6 to 8 MB resident |
 | `rxk mcp`, idle, 20 s | no measurable CPU, 6 to 8 MB resident |
-| Binary | 5.0 MB |
+| Binary | 5.2 MB |
 
 ## Known limits
 
 - `sync_explain` matches a build input to outputs by name. Only the compiler knows which other outputs it affects, so the answer says so.
-- Scripts and Folders only. JSON, TOML, CSV, text and model files outside `node_modules` block with their path. Properties and attributes are listed as not synced.
+- Scripts, Folders and data modules only. YAML, CSV, text and model files outside `node_modules` block with their path. Properties and attributes are listed as not synced.
 - One daemon on port 47880, and one Studio window per target. The plugin always uses that port.
 - `rxk trust` approves `rxk.json`, not the project files it names. A project file can only place files from its own checkout, and only in services that rxk writes to.
 - The import check reads the absolute paths that roblox-ts generates. Relative `require` calls are not checked.

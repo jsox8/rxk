@@ -67,7 +67,8 @@ pub fn find(
         let inner = rel[input.len()..].trim_start_matches('/');
         let module = inner
             .strip_suffix(".tsx")
-            .or_else(|| inner.strip_suffix(".ts"));
+            .or_else(|| inner.strip_suffix(".ts"))
+            .or_else(|| inner.strip_suffix(".json"));
         let owner = deployment
             .steps
             .iter()

@@ -19,7 +19,7 @@ A local Rust service and a native Luau plugin that keep one open Roblox Studio p
 ## Architectural principles
 
 1. **One writer.** One `Target` task per place owns all of its state. The watcher, CLI, plugin and MCP clients send it messages and never mutate anything themselves.
-2. **Decide, then act.** `plan.rs`, `manifest.rs` and `protocol.rs` do no I/O. Every decision about what to write or refuse can be tested without a network or Studio.
+2. **Decide, then act.** `plan.rs`, `manifest.rs`, `data.rs` and `protocol.rs` do no I/O. Every decision about what to write or refuse can be tested without a network or Studio.
 3. **Only touch what rxk created.** Ownership is a persisted manifest. rxk never overwrites or removes an instance unless it owns it and it is unchanged. In a newly selected window, content rxk wrote earlier counts as unchanged until the first sync. An instance that already existed becomes owned only when the developer takes it over from a current preview and it matches the checkout exactly.
 4. **Write ahead, read back.** The pending transition is on disk before Studio is asked to change. Success means matching content was read back, never that a message was sent or a timer ran out.
 5. **Fence every message.** Target, session, place, daemon epoch, generation and operation must all match, on both sides.
@@ -51,7 +51,7 @@ A local Rust service and a native Luau plugin that keep one open Roblox Studio p
 | **M1** MCP server for agents | Done; exit test checked live in Studio with real roblox-ts on 31 December 2026 |
 | **M2** Several places, all script classes, monorepo mapping | Done; exit test checked live in Studio with two unpublished places on 31 December 2026; open items in `docs/studio-checklist.md` |
 | **M3** CI and stability | CI runs `check.sh` and the real roblox-ts builds on every push; open items in `docs/studio-checklist.md` |
-| **M4** Data files, models and properties | Next |
+| **M4** Data files, models and properties | In progress. JSON and TOML are done and match Rojo's output. Text, CSV, properties and models are next and need a plugin change. |
 | **M5** Faster TypeScript builds | Measure on a real project first. Build only what the figures justify. |
 | **M6** Studio pooling and automated testing | Last; nothing else depends on it |
 

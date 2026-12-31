@@ -11,13 +11,14 @@ A lightweight, worktree-native sync tool for Roblox. Switch Git worktrees inside
 | Sync all script classes, `init` files and folders | Yes | Yes |
 | Read `.project.json` | The parts that place code | Yes |
 | Set properties and attributes from project or meta files | Not yet | Yes |
-| JSON, TOML, CSV, text and model files | Not yet | Yes |
+| JSON and TOML files as ModuleScripts | Yes | Yes |
+| YAML, CSV, text and model files | Not yet | Yes |
 | Several places at once | Yes, from one service | Yes, one server each |
 | Build, upload, sourcemap and syncback commands | No | Yes |
 | Switch Git worktrees from the Studio panel | Yes | No |
 | Tell an AI agent whether its edit really reached Studio | Yes, over MCP | No |
 
-When rxk meets a data or model file it does not support yet, it stops and names the file instead of skipping it. Other files, such as Markdown, are ignored.
+When rxk meets one of those files that it does not support yet, it stops and names the file instead of skipping it. Other files, such as Markdown, are ignored.
 
 ## Install
 

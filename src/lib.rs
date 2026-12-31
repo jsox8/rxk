@@ -3,6 +3,7 @@ pub mod cli;
 pub mod compile;
 pub mod config;
 pub mod daemon;
+pub mod data;
 pub mod deps;
 pub mod files;
 pub mod git;

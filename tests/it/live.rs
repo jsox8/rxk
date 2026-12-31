@@ -119,11 +119,32 @@ async fn invalid_files_block_with_their_path_and_recover() {
     fs::remove_file(extra).unwrap();
     rig.until("recovery", |s| s.state == SyncState::Verified)
         .await;
-    let data = write(&rig.fixture.main, "demo/Pack/data.json", "{}\n");
+    let data = write(&rig.fixture.main, "demo/Pack/data.yaml", "a: 1\n");
     let problem = rig.blocked().await;
     assert_eq!(problem.code, Code::Unsupported);
-    assert_eq!(problem.paths, ["demo/Pack/data.json"]);
+    assert_eq!(problem.paths, ["demo/Pack/data.yaml"]);
     fs::remove_dir_all(data.parent().unwrap()).unwrap();
+    rig.until("recovery", |s| s.state == SyncState::Verified)
+        .await;
+}
+
+#[tokio::test]
+async fn data_files_sync_and_a_mistake_keeps_the_last_good_version() {
+    const GOOD: &str = "return {\n\tprice = 5,\n}";
+    let rig = on_main().await;
+    let main = &rig.fixture.main;
+    write(main, "demo/Shop.json", r#"{ "price": 5 }"#);
+    rig.until_source("Shop", GOOD).await;
+    assert_eq!(rig.studio.find("Shop").unwrap().class, "ModuleScript");
+
+    write(main, "demo/Shop.json", r#"{ "price": }"#);
+    let problem = rig.blocked().await;
+    assert_eq!(problem.paths, ["demo/Shop.json"]);
+    assert!(problem.message.contains("line 1 column 12"), "{problem}");
+    assert_eq!(rig.studio.source("Shop").unwrap(), GOOD);
+
+    write(main, "demo/Shop.json", r#"{ "price": 6, }"#);
+    rig.until_source("Shop", "return {\n\tprice = 6,\n}").await;
     rig.until("recovery", |s| s.state == SyncState::Verified)
         .await;
 }

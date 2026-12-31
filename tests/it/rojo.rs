@@ -65,7 +65,8 @@ fn agree(project: &str, files: &[&str]) {
     let directory = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(directory.path()).unwrap();
     for file in files {
-        write(&base, file, "return 1\n");
+        let is_data = file.ends_with(".json");
+        write(&base, file, if is_data { "1" } else { "return 1\n" });
     }
     write(&base, "game/default.project.json", project);
     let expected = rojo(&base.join("game/default.project.json"));
@@ -73,7 +74,7 @@ fn agree(project: &str, files: &[&str]) {
     assert_eq!(rxk(&base, "game/default.project.json"), expected);
 }
 
-const FILES: [&str; 15] = [
+const FILES: [&str; 17] = [
     "game/src/server/Main.server.luau",
     "game/src/server/Util.lua",
     "game/src/server/types.d.ts",
@@ -86,6 +87,8 @@ const FILES: [&str; 15] = [
     "game/src/shared/deep/er/Leaf.luau",
     "game/src/shared/Tool.plugin.luau",
     "game/include/RuntimeLib.lua",
+    "game/src/shared/deep/Items.json",
+    "game/node_modules/@rbxts/services/data.json",
     "game/node_modules/@rbxts/services/init.lua",
     "game/node_modules/@rbxts/types/index.d.ts",
     "packages/combat/out/Damage.luau",
@@ -110,6 +113,91 @@ const TREE: &str = r#"{
 #[ignore = "needs rojo from rokit install"]
 fn projects_map_to_the_same_instances() {
     agree(&format!(r#"{{ "name": "game", "tree": {TREE} }}"#), &FILES);
+}
+
+fn built_sources(model: &str) -> BTreeMap<String, String> {
+    let property = |item: &str, name: &str| {
+        let start = format!("<string name=\"{name}\">");
+        let text = item.split_once(&start)?.1.split_once("</string>")?.0;
+        let text = text.replace("&quot;", "\"").replace("&apos;", "'");
+        Some(
+            text.replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&"),
+        )
+    };
+    model
+        .split("<Item class=\"ModuleScript\"")
+        .skip(1)
+        .map(|item| {
+            (
+                property(item, "Name").unwrap(),
+                property(item, "Source").unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs rojo from rokit install"]
+fn data_files_become_the_same_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(directory.path()).unwrap();
+    let keys = [
+        "", "1x", "_id", "a b", "and", "continue", "end", "goto", "nil", "type", "é",
+    ];
+    let keys: Value = keys
+        .map(|key| (key.to_string(), Value::from(1)))
+        .into_iter()
+        .collect();
+    let numbers = "[0, -0.0, 0.1, 1e21, 1e-7, 12345678901234567890, -5, 1.25]";
+    let text = r#"["", "q\"u\\o\n\r\t\u007f\u00e9 ]]", "</string>&"]"#;
+    let nested = r#"{"z": [[], {}, [{"k": null}], null], "a": {"b": {"c": false}}, "a": {"d": 1}}"#;
+    let toml = "s = \"\"\"x\ny\"\"\"\nd = 1979-05-27T07:32:00.5-07:00\nl = 1979-05-27\ni = 1_000\nh = 0xff\nf = 1.0\nn = nan\np = inf\nm = -inf\na.b.c = 1\n[[t]]\nx = 1\n[[t]]\nx = 2\n";
+    let commented = "{ // one\n \"a\": [1, 2, ], /* two */ \"b\": \"//no\", }\n";
+    let files = [
+        ("Keys.json", keys.to_string()),
+        ("Numbers.json", numbers.into()),
+        ("Text.json", text.into()),
+        ("Nested.json", nested.into()),
+        ("Nothing.json", "null".into()),
+        ("Commented.json", commented.into()),
+        ("Lines.jsonc", commented.into()),
+        ("Table.toml", toml.into()),
+        ("init.json", "{}".into()),
+        ("w.server.json", "1".into()),
+    ];
+    for (name, text) in &files {
+        write(&base, &format!("src/{name}"), text);
+    }
+    let project = r#"{ "name": "game", /* rojo reads this too */ "tree": {
+      "$className": "DataModel", "ReplicatedStorage": { "Data": { "$path": "src" } }, } }"#;
+    write(&base, "default.project.json", project);
+    let output = Command::new("rojo")
+        .args(["build", "--output"])
+        .arg(base.join("out.rbxlx"))
+        .arg(base.join("default.project.json"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("rojo is installed by `rokit install`");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{errors}");
+    let expected = built_sources(&std::fs::read_to_string(base.join("out.rbxlx")).unwrap());
+    assert_eq!(expected.len(), files.len());
+
+    let mapping = Mapping::Project("default.project.json".into());
+    let tree = Tree::scan(&base, &mapping, &Files::default(), &mut BTreeSet::new());
+    let frozen = tree.unwrap().freeze().unwrap();
+    let ours: BTreeMap<String, String> = frozen
+        .manifest
+        .0
+        .iter()
+        .filter_map(|(path, node)| {
+            let source = frozen.source(path, node.digest.as_ref()?).unwrap();
+            Some((path.last().unwrap().clone(), source))
+        })
+        .collect();
+    assert_eq!(ours, expected);
 }
 
 #[test]

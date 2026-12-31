@@ -86,6 +86,8 @@ fn compiler_options() -> String {
 fn damage(factor: u32) -> String {
     format!(
         "import {{ RunService }} from \"@rbxts/services\";\n\
+         import prices from \"./prices.json\";\n\
+         export const price = prices.sword;\n\
          export const damage = (base: number) => (RunService.IsServer() ? base * {factor} : 0);\n"
     )
 }
@@ -115,6 +117,11 @@ fn prepare(checkout: &Path, layout: &Layout) {
         &combat.to_string(),
     );
     write(checkout, SHARED, &damage(2));
+    write(
+        checkout,
+        "packages/combat/src/prices.json",
+        r#"{ "sword": 5 }"#,
+    );
     for (app, own) in [("lobby", "Lobby"), ("match", "Match")] {
         let package = json!({
             "name": app, "private": true, "version": "1.0.0", "devDependencies": types,
@@ -182,6 +189,9 @@ async fn both_places_follow_a_shared_package(layout: &'static Layout) {
         assert!(source.contains("@game"), "{source}");
         let shared = studio.source(SHARED_OUTPUT).unwrap();
         assert!(shared.contains("base * 2"), "{shared}");
+        assert!(shared.contains("\"prices\")"), "{shared}");
+        let prices = studio.source(&format!("{SHARED_OUTPUT}/prices"));
+        assert_eq!(prices.unwrap(), "return {\n\tsword = 5,\n}");
         for module in [
             "ReplicatedStorage/rbxts_include/RuntimeLib",
             "ReplicatedStorage/rbxts_include/node_modules/@rbxts/services",

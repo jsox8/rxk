@@ -110,16 +110,23 @@ pub fn display_path(path: &[String]) -> String {
 }
 
 pub fn canonical_source(bytes: Vec<u8>) -> Result<String, String> {
+    clean_text(bytes).and_then(within_limit)
+}
+
+pub fn clean_text(bytes: Vec<u8>) -> Result<String, String> {
     let text = String::from_utf8(bytes).map_err(|_| "source is not valid UTF-8".to_string())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     if text.contains('\0') {
         return Err("source contains a NUL character".into());
     }
-    let text = if text.contains('\r') {
+    Ok(if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else {
         text.to_string()
-    };
+    })
+}
+
+pub fn within_limit(text: String) -> Result<String, String> {
     if text.chars().count() > MAX_SOURCE_CHARS {
         return Err(format!(
             "source is longer than Studio's limit of {MAX_SOURCE_CHARS} characters"

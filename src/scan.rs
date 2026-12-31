@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{Mapping, Root};
+use crate::data::plain_json;
 use crate::deps;
 use crate::files::{Files, Script};
 use crate::manifest::{Class, Digest, InstancePath, MAX_NAME_CHARS, Manifest, Node, display_path};
@@ -13,6 +14,9 @@ use crate::protocol::{Code, Problem};
 
 const NESTED_PROJECT: &str = "default.project.json";
 const MODULES: &str = "node_modules";
+const PACKAGE_SETTINGS: &[&str] = &["package.json", "tsconfig.json"];
+const MODELS: &[&str] = &[".rbxm", ".rbxmx", ".model.json", ".model.jsonc"];
+const SETTINGS: &[&str] = &[".meta.jsonc", ".project.jsonc"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -87,6 +91,7 @@ pub enum Placement {
 
 enum Mapped {
     Script { stem: String, kind: Kind },
+    Data { stem: String },
     Project { stem: String },
     Meta,
     Ignored,
@@ -121,6 +126,12 @@ fn map_file(name: &str) -> Mapped {
     if name.ends_with(".meta.json") {
         return Mapped::Meta;
     }
+    if is_model(name) || SETTINGS.iter().any(|suffix| name.ends_with(suffix)) {
+        return Mapped::Unsupported("this file type is not supported yet");
+    }
+    if let Some((stem, "json" | "jsonc" | "toml")) = name.rsplit_once('.') {
+        return Mapped::Data { stem: stem.into() };
+    }
     let extension = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
     match extension {
         "json" | "jsonc" | "toml" | "yaml" | "yml" | "csv" | "txt" | "rbxm" | "rbxmx" => {
@@ -131,9 +142,12 @@ fn map_file(name: &str) -> Mapped {
 }
 
 fn is_model(name: &str) -> bool {
-    [".rbxm", ".rbxmx", ".model.json"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+    MODELS.iter().any(|suffix| name.ends_with(suffix))
+}
+
+fn is_package_settings(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    is_packaged(rel) && PACKAGE_SETTINGS.contains(&name)
 }
 
 pub fn is_packaged(rel: &str) -> bool {
@@ -366,21 +380,25 @@ impl Walk<'_> {
             Mapped::Unsupported(reason) => Err(failed(rel, reason)),
             Mapped::Meta => check_meta(rel, &self.base.join(real)),
             Mapped::Project { stem } => self.nest(rel, real.to_string(), Some(&stem)),
-            Mapped::Script { stem, kind } => {
-                check_name(rel, &stem)?;
-                let loaded = self.files.load(&self.base.join(real), self.keep_warm);
-                let Some(loaded) = loaded.map_err(|error| failed(rel, error))? else {
-                    return self.vanished(rel);
-                };
-                let script = loaded
-                    .script
-                    .expect("scripts are recognised by their extension")
-                    .map_err(|reason| failed(rel, reason))?;
-                let entry = Entry::Script { kind, script };
-                self.mount.entries.insert(rel.to_string(), entry);
-                Ok(())
-            }
+            Mapped::Data { .. } if is_package_settings(rel) => Ok(()),
+            Mapped::Data { stem } => self.script(rel, real, &stem, Kind::Module),
+            Mapped::Script { stem, kind } => self.script(rel, real, &stem, kind),
         }
+    }
+
+    fn script(&mut self, rel: &str, real: &str, stem: &str, kind: Kind) -> Result<(), Problem> {
+        check_name(rel, stem)?;
+        let loaded = self.files.load(&self.base.join(real), self.keep_warm);
+        let Some(loaded) = loaded.map_err(|error| failed(rel, error))? else {
+            return self.vanished(rel);
+        };
+        let script = loaded
+            .script
+            .expect("scripts are recognised by their extension")
+            .map_err(|reason| failed(rel, reason))?;
+        let entry = Entry::Script { kind, script };
+        self.mount.entries.insert(rel.to_string(), entry);
+        Ok(())
     }
 }
 
@@ -467,7 +485,7 @@ impl Mount {
         match (self.entries.get(rel), map_file(last)) {
             (Some(Entry::Folder), _) => path.push(last.to_string()),
             (_, Mapped::Script { stem, .. }) if stem == "init" => {}
-            (_, Mapped::Script { stem, .. }) => path.push(stem),
+            (_, Mapped::Script { stem, .. } | Mapped::Data { stem }) => path.push(stem),
             _ => path.push(last.to_string()),
         }
         path
@@ -538,7 +556,10 @@ impl Mount {
         let real = base.join(self.real(rel));
         match map_file(name) {
             _ if real.is_dir() => Placement::Skipped("holds no scripts".into()),
-            Mapped::Script { .. } => Placement::Gone(self.instance_of(rel)),
+            Mapped::Data { .. } if is_package_settings(rel) => {
+                Placement::Skipped("a package's own settings are not synced".into())
+            }
+            Mapped::Script { .. } | Mapped::Data { .. } => Placement::Gone(self.instance_of(rel)),
             Mapped::Ignored if !real.exists() && !name.contains('.') => {
                 Placement::Gone(self.instance_of(rel))
             }
@@ -576,7 +597,7 @@ fn check_meta(rel: &str, full: &Path) -> Result<(), Problem> {
         Err(error) => return Err(failed(rel, error)),
     };
     let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| failed(rel, error))?;
+        serde_json::from_str(&plain_json(&text)).map_err(|error| failed(rel, error))?;
     let changes_nothing = |key: &str, value: &serde_json::Value| match key {
         "ignoreUnknownInstances" | "id" => true,
         "className" => value == "Folder",
@@ -883,7 +904,8 @@ impl Tree {
                 let real = mount.real(rel);
                 let stem = real
                     .strip_suffix(".luau")
-                    .or_else(|| real.strip_suffix(".lua"));
+                    .or_else(|| real.strip_suffix(".lua"))
+                    .or_else(|| real.strip_suffix(".json"));
                 if matches!(entry, Entry::Script { .. })
                     && (dir.is_empty() || is_within(&real, dir))
                     && !is_packaged(&real)
@@ -1098,6 +1120,44 @@ mod tests {
     }
 
     #[test]
+    fn data_files_become_modules_and_packages_keep_their_data() {
+        let checkout = Checkout::demo();
+        checkout.write("demo/Sub/init.json", "1");
+        checkout.write("demo/Items.jsonc", "{} // none");
+        checkout.write("demo/w.server.toml", "");
+        checkout.write("demo/node_modules/@rbxts/p/data.json", "2");
+        checkout.write("demo/node_modules/@rbxts/p/package.json", "not json");
+        checkout.write("demo/node_modules/@rbxts/types/package.json", "{}");
+        let frozen = checkout.scan().unwrap().freeze().unwrap();
+        let modules: Vec<String> = frozen
+            .manifest
+            .0
+            .iter()
+            .filter(|(_, node)| node.digest.is_some())
+            .map(|(path, node)| format!("{} {}", display_path(&path[2..]), node.class.name()))
+            .collect();
+        assert_eq!(
+            modules,
+            [
+                "Items ModuleScript",
+                "Sub.init ModuleScript",
+                "node_modules.@rbxts.p.data ModuleScript",
+                "w.server ModuleScript",
+            ]
+        );
+        let types: InstancePath = [
+            "ReplicatedStorage",
+            "RxkDemo",
+            "node_modules",
+            "@rbxts",
+            "types",
+        ]
+        .map(String::from)
+        .into();
+        assert!(!frozen.manifest.0.contains_key(&types));
+    }
+
+    #[test]
     fn blocks_missing_roots_ambiguity_and_unsupported_files() {
         let checkout = Checkout::demo();
         assert_eq!(checkout.failure().code, Code::OutputMissing);
@@ -1106,10 +1166,15 @@ mod tests {
             ("A.lua", Code::Ambiguous),
             ("A.server.luau", Code::Ambiguous),
             ("init.luau", Code::Unsupported),
-            ("data.json", Code::Unsupported),
+            ("A.json", Code::Ambiguous),
+            ("wrong.json", Code::Unsupported),
+            ("data.yaml", Code::Unsupported),
+            ("B.model.json", Code::Unsupported),
+            ("B.meta.jsonc", Code::Unsupported),
             ("m.rbxm", Code::Unsupported),
         ] {
-            let file = checkout.write(&format!("demo/{extra}"), "");
+            let text = if extra == "A.json" { "{}" } else { "" };
+            let file = checkout.write(&format!("demo/{extra}"), text);
             let problem = checkout.failure();
             assert_eq!(problem.code, code, "{extra}");
             assert!(problem.paths.contains(&format!("demo/{extra}")), "{extra}");

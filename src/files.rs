@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::manifest::{Digest, InstancePath, canonical_source, digest};
+use crate::data::module_source;
+use crate::manifest::{Digest, InstancePath, digest};
 
 const COARSE_CLOCK: Duration = Duration::from_secs(2);
 const FINE_CLOCK: Duration = Duration::from_millis(10);
@@ -107,12 +108,9 @@ impl Files {
             Err(error) => return missing(error),
         };
         let raw = digest(&bytes);
-        let is_script = path
-            .extension()
-            .is_some_and(|extension| extension == "luau" || extension == "lua");
         let mut warm: Option<(Digest, Arc<str>)> = None;
-        let script = is_script.then(|| {
-            let source = canonical_source(bytes)?;
+        let script = module_source(path, bytes).map(|source| {
+            let source = source?;
             let script = Script {
                 digest: digest(source.as_bytes()),
                 imports: imports(&source).into(),
@@ -146,7 +144,7 @@ impl Files {
             return Some(source.to_string());
         }
         drop(warm);
-        let source = canonical_source(fs::read(path).ok()?).ok()?;
+        let source = module_source(path, fs::read(path).ok()?)?.ok()?;
         self.lock().reads += 1;
         (digest(source.as_bytes()) == *expected).then_some(source)
     }

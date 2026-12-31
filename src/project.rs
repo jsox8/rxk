@@ -1,6 +1,7 @@
 use serde_json::{Map, Value};
 
 use crate::config::APPROVED_SERVICES;
+use crate::data::plain_json;
 use crate::manifest::{InstancePath, MAX_NAME_CHARS, display_path};
 use crate::protocol::{Code, Problem};
 
@@ -71,7 +72,8 @@ impl Project {
         let bad = |reason: String| {
             Problem::new(Code::Config, format!("{file}: {reason}")).with_paths([file.to_string()])
         };
-        let value: Value = serde_json::from_str(text).map_err(|error| bad(error.to_string()))?;
+        let value: Value =
+            serde_json::from_str(&plain_json(text)).map_err(|error| bad(error.to_string()))?;
         let tree = value.get("tree").cloned();
         let mut ignore = Vec::new();
         for pattern in value["globIgnorePaths"].as_array().into_iter().flatten() {
