@@ -1,6 +1,6 @@
 # rxk
 
-A local Rust service and a native Luau plugin that keep one open Roblox Studio place in step with a chosen Git checkout. The goal is a Rojo alternative for live syncing, with Git worktrees built in. `relay-brief.md` is the specification. `docs/architecture.md` explains the design and its trade-offs.
+A local Rust service and a native Luau plugin that keep one open Roblox Studio place in step with a chosen Git checkout. The goal is lightweight, worktree-native sync that AI agents can verify. Rojo is the compatibility reference, not the pitch. `relay-brief.md` is the specification. `docs/architecture.md` explains the design and its trade-offs.
 
 ## Commands
 

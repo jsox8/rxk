@@ -1,8 +1,8 @@
 # rxk
 
-A [Rojo](https://rojo.space) alternative for syncing code into Roblox Studio, in early development. What it adds is Git worktrees: switch between them inside one open Studio window, with a preview first and a check afterwards.
+A lightweight, worktree-native sync tool for Roblox. Switch Git worktrees inside one open Studio window, and let AI agents check that their code really arrived.
 
-> **Status: early, and not a Rojo replacement yet.** Worktree switching, project files, all script classes, two places at once and the agent tools have been checked in real Roblox Studio on macOS. Open items are in [the live checklist](docs/studio-checklist.md). Try it on a local place before you point it at real work.
+> **Status: early, and not a [Rojo](https://rojo.space) replacement yet.** Worktree switching, project files, all script classes, two places at once and the agent tools have been checked in real Roblox Studio on macOS. Open items are in [the live checklist](docs/studio-checklist.md). Try it on a local place before you point it at real work.
 
 ## Compared with Rojo
 
