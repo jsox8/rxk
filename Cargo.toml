@@ -3,7 +3,7 @@ name = "rxk"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
-description = "Worktree-aware sync service for Roblox Studio"
+description = "A Rojo alternative for Roblox Studio with built-in Git worktree switching"
 license = "MIT"
 publish = false
 

@@ -1,8 +1,22 @@
 # rxk
 
-Switch Git worktrees inside one open Roblox Studio window. rxk previews the whole managed script tree, applies only what differs, checks the result, and catches up by itself after a restart.
+A [Rojo](https://rojo.space) alternative for syncing code into Roblox Studio, in early development. What it adds is Git worktrees: switch between them inside one open Studio window, with a preview first and a check afterwards.
 
-> **Status: M0, for review.** The full demo passes in real Roblox Studio on macOS, and so do all automated tests. Open items are in [the live checklist](docs/studio-checklist.md). Try it on a local place before you point it at real work.
+> **Status: early, and not a Rojo replacement yet.** Worktree switching works in real Roblox Studio on macOS, and all automated tests pass. Only ModuleScripts and Folders sync so far. Open items are in [the live checklist](docs/studio-checklist.md). Try it on a local place before you point it at real work.
+
+## Compared with Rojo
+
+| | rxk today | Rojo 7 |
+|---|---|---|
+| Sync ModuleScripts and folders | Yes | Yes |
+| Server scripts, client scripts and `init` files | Not yet | Yes |
+| Read `.project.json` | Not yet, uses `rxk.json` | Yes |
+| JSON, TOML, CSV, text and model files | Not yet | Yes |
+| Several places at once | Not yet | Yes, one server each |
+| Build, upload, sourcemap and syncback commands | No | Yes |
+| Switch Git worktrees from the Studio panel | Yes | No |
+
+When rxk meets a file it does not support, it stops and names the file instead of skipping it.
 
 ## Install
 
@@ -27,7 +41,7 @@ Commit a `rxk.json` at the root of the checkout:
 ```
 
 - `path` is a directory of `.luau` or `.lua` ModuleScripts. Subdirectories become Folders.
-- `instance` is a **Folder that must already exist in Studio**. Start with it empty: rxk does not take over scripts that Rojo or anyone else put there, and blocks instead of overwriting them.
+- `instance` is a **Folder that must already exist in Studio**. It can be empty. Scripts that Rojo or anyone else put there are never overwritten; see [Scripts that are already in your place](#scripts-that-are-already-in-your-place).
 - `placeId` (optional) limits syncing to that place.
 - `build` (optional) makes rxk run your compiler. See [`examples/rxk.json`](examples/rxk.json) for roblox-ts, and do not run a second watcher on the same output.
 
