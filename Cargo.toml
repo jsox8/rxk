@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Worktree-aware sync service for Roblox Studio"
+license = "MIT"
 publish = false
 
 [dependencies]

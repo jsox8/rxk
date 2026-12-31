@@ -116,3 +116,7 @@ rokit install
 ```
 
 [CLAUDE.md](CLAUDE.md) holds the principles, standards and milestone state. [docs/architecture.md](docs/architecture.md) holds the design review.
+
+## License
+
+[MIT](LICENSE)
