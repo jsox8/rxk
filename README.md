@@ -16,7 +16,7 @@ A [Rojo](https://rojo.space) alternative for syncing code into Roblox Studio, in
 | Build, upload, sourcemap and syncback commands | No | Yes |
 | Switch Git worktrees from the Studio panel | Yes | No |
 
-When rxk meets a file it does not support, it stops and names the file instead of skipping it.
+When rxk meets a script, data or model file it does not support yet, it stops and names the file instead of skipping it. Other files, such as Markdown, are ignored.
 
 ## Install
 
